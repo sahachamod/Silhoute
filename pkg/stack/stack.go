@@ -2,6 +2,7 @@ package stack
 
 import (
 	"context"
+	"crypto/md5"
 	"fmt"
 	"regexp"
 	"strings"
@@ -134,16 +135,24 @@ func (p *Profiler) Profile(ctx context.Context) scanner.ModuleResult {
 		return result
 	}
 
+	// Detect SPA: if random nonexistent paths return 200 with similar body size, it's a catch-all
+	isSPA := false
+	spaURL := strings.TrimRight(p.target, "/") + "/silhouette-spa-check-" + fmt.Sprintf("%x", time.Now().UnixNano()%99999)
+	spaResp, err := p.client.Get(ctx, spaURL, nil)
+	if err == nil && spaResp.StatusCode == 200 && bodySimilar(resp.Body, spaResp.Body) {
+		isSPA = true
+	}
+
 	serverFindings := p.analyzeServerHeader(resp)
 	result.Findings = append(result.Findings, serverFindings...)
 
-	techFindings := p.detectTechnologies(ctx, resp)
+	techFindings := p.detectTechnologies(ctx, resp, isSPA)
 	result.Findings = append(result.Findings, techFindings...)
 
 	headerFindings := p.analyzeHeaders(resp)
 	result.Findings = append(result.Findings, headerFindings...)
 
-	errorFindings := p.analyzeErrorPages(ctx)
+	errorFindings := p.analyzeErrorPages(ctx, isSPA, resp.Body)
 	result.Findings = append(result.Findings, errorFindings...)
 
 	secHeaderFindings := p.analyzeSecurityHeaders(resp)
@@ -190,11 +199,12 @@ func (p *Profiler) analyzeServerHeader(resp *httpclient.Response) []scanner.Find
 	return findings
 }
 
-func (p *Profiler) detectTechnologies(ctx context.Context, resp *httpclient.Response) []scanner.Finding {
+func (p *Profiler) detectTechnologies(ctx context.Context, resp *httpclient.Response, isSPA bool) []scanner.Finding {
 	var findings []scanner.Finding
 	detected := make(map[string]bool)
 
 	bodyStr := string(resp.Body)
+	homeBody := resp.Body
 
 	for _, sig := range techSignatures {
 		score := 0
@@ -268,7 +278,23 @@ func (p *Profiler) detectTechnologies(ctx context.Context, resp *httpclient.Resp
 				continue
 			}
 
-			if probeResp.StatusCode == 200 || probeResp.StatusCode == 301 || probeResp.StatusCode == 302 {
+			if probeResp.StatusCode == 301 || probeResp.StatusCode == 302 {
+				detected[sig.Name] = true
+				findings = append(findings, scanner.Finding{
+					Category:   sig.Category,
+					Name:       sig.Name,
+					Value:      "Detected",
+					Confidence: scanner.ConfHigh,
+					Evidence:   []string{fmt.Sprintf("Path redirect: %s → %d", path, probeResp.StatusCode)},
+				})
+				break
+			}
+
+			if probeResp.StatusCode == 200 {
+				// If SPA, skip unless the body is genuinely different from homepage
+				if isSPA && bodySimilar(homeBody, probeResp.Body) {
+					continue
+				}
 				detected[sig.Name] = true
 				findings = append(findings, scanner.Finding{
 					Category:   sig.Category,
@@ -283,6 +309,44 @@ func (p *Profiler) detectTechnologies(ctx context.Context, resp *httpclient.Resp
 	}
 
 	return findings
+}
+
+func bodyHash(body []byte) string {
+	h := md5.Sum(body)
+	return fmt.Sprintf("%x", h)
+}
+
+func bodySimilar(a, b []byte) bool {
+	la, lb := len(a), len(b)
+	if la == 0 && lb == 0 {
+		return true
+	}
+	if la == 0 || lb == 0 {
+		return false
+	}
+
+	// Method 1: If the first 200 bytes match (same HTML shell), it's the same SPA page
+	prefixLen := 200
+	if la < prefixLen {
+		prefixLen = la
+	}
+	if lb < prefixLen {
+		prefixLen = lb
+	}
+	if string(a[:prefixLen]) == string(b[:prefixLen]) {
+		return true
+	}
+
+	// Method 2: If lengths are within 15% of each other, consider similar
+	diff := la - lb
+	if diff < 0 {
+		diff = -diff
+	}
+	threshold := la * 15 / 100
+	if threshold < 100 {
+		threshold = 100
+	}
+	return diff < threshold
 }
 
 func (p *Profiler) analyzeHeaders(resp *httpclient.Response) []scanner.Finding {
@@ -330,7 +394,7 @@ func (p *Profiler) analyzeHeaders(resp *httpclient.Response) []scanner.Finding {
 	return findings
 }
 
-func (p *Profiler) analyzeErrorPages(ctx context.Context) []scanner.Finding {
+func (p *Profiler) analyzeErrorPages(ctx context.Context, isSPA bool, homeBody []byte) []scanner.Finding {
 	var findings []scanner.Finding
 
 	errorPaths := []struct {
@@ -367,6 +431,11 @@ func (p *Profiler) analyzeErrorPages(ctx context.Context) []scanner.Finding {
 		}
 
 		if resp.StatusCode == 200 {
+			// SPA returns 200 for everything — skip unless body is genuinely different
+			if isSPA && bodySimilar(homeBody, resp.Body) {
+				continue
+			}
+
 			detail := ""
 			if ep.path == "/.git/HEAD" {
 				if strings.Contains(string(resp.Body), "ref:") {

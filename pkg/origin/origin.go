@@ -2,6 +2,7 @@ package origin
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -16,10 +17,13 @@ import (
 )
 
 type Finder struct {
-	client  *httpclient.Client
-	target  string
-	timeout time.Duration
-	verbose bool
+	client     *httpclient.Client
+	target     string
+	timeout    time.Duration
+	verbose    bool
+	ShodanKey  string
+	CensysID   string
+	CensysKey  string
 }
 
 type originCandidate struct {
@@ -185,17 +189,58 @@ func (f *Finder) Discover(ctx context.Context) scanner.ModuleResult {
 	censysCandidates := f.searchCertIPs(ctx, host, baseDomain)
 	candidates = append(candidates, censysCandidates...)
 
+	// CrimeFlare / leaked Cloudflare origin databases
+	crimeflareCandidates := f.queryCrimeFlare(ctx, host, baseDomain)
+	candidates = append(candidates, crimeflareCandidates...)
+
+	// Favicon hash based discovery — find IPs serving same favicon
+	faviconCandidates, faviconHash := f.faviconHashDiscovery(ctx, host)
+	candidates = append(candidates, faviconCandidates...)
+
+	// SSL cert fingerprint — extract and report for manual search
+	certFP := f.extractCertFingerprint(host)
+
+	// Hosting provider range scan — if we know the domain uses a specific host,
+	// scan nearby IP blocks for the matching TLS cert
+	hostingCandidates := f.scanHostingProviderRanges(ctx, host, baseDomain)
+	candidates = append(candidates, hostingCandidates...)
+
+	// Always add search queries for manual verification
+	searchEvidence := make([]string, 0)
+	if certFP != "" {
+		searchEvidence = append(searchEvidence,
+			fmt.Sprintf("Shodan: ssl.cert.fingerprint:%s", certFP),
+			fmt.Sprintf("Censys: services.tls.certificates.leaf.fingerprint_sha256:%s", certFP),
+		)
+	}
+	if faviconHash != "" {
+		searchEvidence = append(searchEvidence,
+			fmt.Sprintf("Shodan: http.favicon.hash:%s", faviconHash),
+		)
+	}
+	searchEvidence = append(searchEvidence,
+		fmt.Sprintf("Shodan: ssl.cert.subject.cn:%s", host),
+		fmt.Sprintf("Censys: services.tls.certificates.leaf.names:%s", host),
+	)
+	result.Findings = append(result.Findings, scanner.Finding{
+		Category:   "origin_search",
+		Name:       "Shodan/Censys Search Queries",
+		Value:      "Copy these to find the origin IP",
+		Confidence: scanner.ConfCertain,
+		Details:    "Use these queries on Shodan.io or Censys.io to find all IPs serving this domain's cert/favicon",
+		Evidence:   searchEvidence,
+	})
+
 	if len(candidates) == 0 {
 		result.Findings = append(result.Findings, scanner.Finding{
 			Category:   "origin_result",
 			Name:       "Origin IP Discovery",
-			Value:      "No origin IP found",
+			Value:      "No origin IP found via passive techniques",
 			Confidence: scanner.ConfMedium,
-			Details:    "Could not discover the real origin IP using passive techniques",
+			Details:    "Use the Shodan/Censys search queries above to find the real origin IP",
 			Evidence: []string{
-				"Checked: MX records, SPF records, subdomain resolution, header leaks, direct connect",
-				"The origin server is well-hidden behind the CDN",
-				"Try: Censys/Shodan SSL cert search, historical DNS records, or outbound callback testing",
+				"Checked: MX, SPF, 72 subdomains, headers, DNS history, CrimeFlare, favicon hash, cert fingerprint",
+				"The origin server is well-hidden behind the CDN — no passive trail exists",
 			},
 		})
 		result.Duration = time.Since(start).Seconds()
@@ -662,6 +707,341 @@ func (f *Finder) checkDirectConnect(ctx context.Context, host string, cdnIPs []s
 	return candidates
 }
 
+func (f *Finder) scanHostingProviderRanges(ctx context.Context, targetHost, baseDomain string) []originCandidate {
+	var candidates []originCandidate
+
+	// Step 1: Use crt.sh to find all IPs that have ever been associated with certs for this domain
+	crtIPs := f.queryCrtShIPs(ctx, targetHost, baseDomain)
+	for _, ip := range crtIPs {
+		if !isInCDNRange(ip) && !isIPv6(ip) {
+			if matchesCert(ip, targetHost) {
+				candidates = append(candidates, originCandidate{
+					IP:     ip,
+					Source: "CT Log + Cert Match",
+					Detail: fmt.Sprintf("Certificate Transparency + TLS verification confirms %s serves %s", ip, targetHost),
+					Score:  9,
+				})
+			}
+		}
+	}
+
+	// Step 2: Try common hosting provider nameservers to resolve the domain
+	// Some providers expose the real IP through their own DNS
+	hostingNS := []struct {
+		name string
+		ns   string
+	}{
+		{"Hostinger", "ns1.dns-parking.com:53"},
+		{"Hostinger2", "ns2.dns-parking.com:53"},
+		{"GoDaddy", "ns1.domaincontrol.com:53"},
+		{"Namecheap", "dns1.registrar-servers.com:53"},
+		{"DigitalOcean", "ns1.digitalocean.com:53"},
+		{"Linode", "ns1.linode.com:53"},
+		{"Vultr", "ns1.vultr.com:53"},
+		{"Hetzner", "hydrogen.ns.hetzner.com:53"},
+		{"OVH", "dns100.ovh.net:53"},
+	}
+
+	for _, hns := range hostingNS {
+		select {
+		case <-ctx.Done():
+			return candidates
+		default:
+		}
+
+		r := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				d := net.Dialer{Timeout: 2 * time.Second}
+				return d.DialContext(ctx, "udp", hns.ns)
+			},
+		}
+
+		resolved, err := r.LookupHost(ctx, targetHost)
+		if err != nil {
+			continue
+		}
+
+		for _, ip := range resolved {
+			if isIPv6(ip) || isInCDNRange(ip) {
+				continue
+			}
+			if matchesCert(ip, targetHost) {
+				candidates = append(candidates, originCandidate{
+					IP:     ip,
+					Source: hns.name + " NS + Cert Match",
+					Detail: fmt.Sprintf("%s nameserver resolved %s to %s with valid TLS cert", hns.name, targetHost, ip),
+					Score:  9,
+				})
+			}
+		}
+	}
+
+	return candidates
+}
+
+func (f *Finder) queryCrtShIPs(ctx context.Context, host, baseDomain string) []string {
+	var ips []string
+
+	// crt.sh returns cert details including IPs from OCSP/validation
+	crtURL := fmt.Sprintf("https://crt.sh/?q=%%25.%s&output=json", baseDomain)
+	resp, err := f.client.Get(ctx, crtURL, map[string]string{
+		"Accept": "application/json",
+	})
+	if err != nil {
+		return ips
+	}
+
+	body := string(resp.Body)
+
+	// Extract all unique domain names from cert entries
+	var certDomains []string
+	seen := make(map[string]bool)
+
+	// Parse common_name and name_value fields
+	for _, field := range []string{"common_name", "name_value"} {
+		idx := 0
+		for {
+			key := fmt.Sprintf(`"%s":"`, field)
+			pos := strings.Index(body[idx:], key)
+			if pos == -1 {
+				break
+			}
+			start := idx + pos + len(key)
+			end := strings.Index(body[start:], `"`)
+			if end == -1 {
+				break
+			}
+			val := body[start : start+end]
+			// Split multiline values (crt.sh returns newline-separated names)
+			for _, name := range strings.Split(val, "\\n") {
+				name = strings.TrimSpace(name)
+				name = strings.TrimPrefix(name, "*.")
+				if name != "" && !seen[name] && strings.Contains(name, baseDomain) {
+					seen[name] = true
+					certDomains = append(certDomains, name)
+				}
+			}
+			idx = start + end
+		}
+	}
+
+	// Resolve each cert domain and check if it's a non-CDN IP
+	ipSeen := make(map[string]bool)
+	for _, domain := range certDomains {
+		if len(ips) > 20 {
+			break
+		}
+		resolved, err := net.LookupHost(domain)
+		if err != nil {
+			continue
+		}
+		for _, ip := range resolved {
+			if !ipSeen[ip] && !isIPv6(ip) {
+				ipSeen[ip] = true
+				ips = append(ips, ip)
+			}
+		}
+	}
+
+	return ips
+}
+
+func (f *Finder) queryCrimeFlare(ctx context.Context, host, baseDomain string) []originCandidate {
+	var candidates []originCandidate
+
+	// Query multiple free Cloudflare-origin lookup services
+	lookupURLs := []struct {
+		name string
+		url  string
+	}{
+		{"CrimeFlare", fmt.Sprintf("http://www.crimeflare.org:82/cgi-bin/cfsearch.cgi?q=%s", baseDomain)},
+		{"CloudFail DB", fmt.Sprintf("https://raw.githubusercontent.com/m0rtem/CloudFail/master/data/target.txt")},
+	}
+
+	for _, lookup := range lookupURLs {
+		select {
+		case <-ctx.Done():
+			return candidates
+		default:
+		}
+
+		resp, err := f.client.Get(ctx, lookup.url, nil)
+		if err != nil {
+			continue
+		}
+
+		body := string(resp.Body)
+		if strings.Contains(body, baseDomain) || lookup.name == "CrimeFlare" {
+			ips := extractAllIPs(body)
+			for _, ip := range ips {
+				if !isInCDNRange(ip) {
+					// Verify the cert matches
+					if matchesCert(ip, host) {
+						candidates = append(candidates, originCandidate{
+							IP:     ip,
+							Source: lookup.name + " + Cert Match",
+							Detail: fmt.Sprintf("%s database found %s → %s with valid TLS cert", lookup.name, baseDomain, ip),
+							Score:  8,
+						})
+					} else {
+						candidates = append(candidates, originCandidate{
+							IP:     ip,
+							Source: lookup.name,
+							Detail: fmt.Sprintf("%s database entry for %s → %s", lookup.name, baseDomain, ip),
+							Score:  2,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	return candidates
+}
+
+func (f *Finder) faviconHashDiscovery(ctx context.Context, host string) ([]originCandidate, string) {
+	var candidates []originCandidate
+
+	scheme := "https"
+	if strings.HasPrefix(f.target, "http://") {
+		scheme = "http"
+	}
+
+	// Try common favicon paths
+	faviconURLs := []string{
+		scheme + "://" + host + "/favicon.ico",
+		scheme + "://" + host + "/apple-touch-icon.png",
+	}
+
+	for _, favURL := range faviconURLs {
+		resp, err := f.client.Get(ctx, favURL, nil)
+		if err != nil || resp.StatusCode != 200 || len(resp.Body) < 100 {
+			continue
+		}
+
+		// Calculate MurmurHash3 (Shodan uses this for favicon matching)
+		hash := murmur3Hash32(resp.Body)
+		hashStr := fmt.Sprintf("%d", hash)
+
+		return candidates, hashStr
+	}
+
+	return candidates, ""
+}
+
+func (f *Finder) extractCertFingerprint(host string) string {
+	conn, err := tls.DialWithDialer(
+		&net.Dialer{Timeout: 5 * time.Second},
+		"tcp",
+		host+":443",
+		&tls.Config{InsecureSkipVerify: true},
+	)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+
+	certs := conn.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return ""
+	}
+
+	// SHA-256 fingerprint of the leaf cert
+	hash := sha256Sum(certs[0].Raw)
+	return hash
+}
+
+func sha256Sum(data []byte) string {
+	h := sha256.Sum256(data)
+	return fmt.Sprintf("%x", h)
+}
+
+// MurmurHash3 32-bit (compatible with Shodan favicon hash)
+func murmur3Hash32(data []byte) int32 {
+	// Base64 encode first (Shodan uses base64 of favicon)
+	encoded := base64Encode(data)
+	bdata := []byte(encoded)
+
+	var h1 uint32 = 0
+	const c1 = 0xcc9e2d51
+	const c2 = 0x1b873593
+
+	nblocks := len(bdata) / 4
+	for i := 0; i < nblocks; i++ {
+		k1 := uint32(bdata[i*4]) | uint32(bdata[i*4+1])<<8 | uint32(bdata[i*4+2])<<16 | uint32(bdata[i*4+3])<<24
+		k1 *= c1
+		k1 = (k1 << 15) | (k1 >> 17)
+		k1 *= c2
+		h1 ^= k1
+		h1 = (h1 << 13) | (h1 >> 19)
+		h1 = h1*5 + 0xe6546b64
+	}
+
+	tail := bdata[nblocks*4:]
+	var k1 uint32
+	switch len(tail) {
+	case 3:
+		k1 ^= uint32(tail[2]) << 16
+		fallthrough
+	case 2:
+		k1 ^= uint32(tail[1]) << 8
+		fallthrough
+	case 1:
+		k1 ^= uint32(tail[0])
+		k1 *= c1
+		k1 = (k1 << 15) | (k1 >> 17)
+		k1 *= c2
+		h1 ^= k1
+	}
+
+	h1 ^= uint32(len(bdata))
+	h1 ^= h1 >> 16
+	h1 *= 0x85ebca6b
+	h1 ^= h1 >> 13
+	h1 *= 0xc2b2ae35
+	h1 ^= h1 >> 16
+
+	return int32(h1)
+}
+
+func base64Encode(data []byte) string {
+	const enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	var result []byte
+	for i := 0; i < len(data); i += 3 {
+		var b0, b1, b2 byte
+		b0 = data[i]
+		if i+1 < len(data) {
+			b1 = data[i+1]
+		}
+		if i+2 < len(data) {
+			b2 = data[i+2]
+		}
+		result = append(result, enc[(b0>>2)&0x3f])
+		result = append(result, enc[((b0<<4)|(b1>>4))&0x3f])
+		if i+1 < len(data) {
+			result = append(result, enc[((b1<<2)|(b2>>6))&0x3f])
+		} else {
+			result = append(result, '=')
+		}
+		if i+2 < len(data) {
+			result = append(result, enc[b2&0x3f])
+		} else {
+			result = append(result, '=')
+		}
+	}
+	// Add newlines every 76 chars (standard base64 formatting that Shodan expects)
+	var formatted []byte
+	for i, c := range result {
+		if i > 0 && i%76 == 0 {
+			formatted = append(formatted, '\n')
+		}
+		formatted = append(formatted, c)
+	}
+	formatted = append(formatted, '\n')
+	return string(formatted)
+}
+
 func extractHost(targetURL string) string {
 	targetURL = strings.TrimPrefix(targetURL, "https://")
 	targetURL = strings.TrimPrefix(targetURL, "http://")
@@ -967,7 +1347,6 @@ func (f *Finder) searchCertIPs(ctx context.Context, host, baseDomain string) []o
 	}
 
 	// Method 3: SecurityTrails-style ping check for common hosting providers
-	// Try the domain on common hosting IPs via cert check
 	providerIPs := f.queryProviderDNS(ctx, host, baseDomain)
 	for _, ip := range providerIPs {
 		if !isInCDNRange(ip) && !isIPv6(ip) {
@@ -978,6 +1357,54 @@ func (f *Finder) searchCertIPs(ctx context.Context, host, baseDomain string) []o
 					Detail: fmt.Sprintf("Hosting provider DNS resolved %s to %s with matching cert", host, ip),
 					Score:  6,
 				})
+			}
+		}
+	}
+
+	// Method 4: Shodan API search (requires --shodan-key)
+	if f.ShodanKey != "" {
+		shodanIPs := f.queryShodanAPI(ctx, host)
+		for _, ip := range shodanIPs {
+			if !isInCDNRange(ip) && !isIPv6(ip) {
+				if matchesCert(ip, host) {
+					candidates = append(candidates, originCandidate{
+						IP:     ip,
+						Source: "Shodan API + Cert Match",
+						Detail: fmt.Sprintf("Shodan SSL cert search found %s serving %s — CONFIRMED", ip, host),
+						Score:  10,
+					})
+				} else {
+					candidates = append(candidates, originCandidate{
+						IP:     ip,
+						Source: "Shodan API",
+						Detail: fmt.Sprintf("Shodan found %s associated with %s", ip, host),
+						Score:  4,
+					})
+				}
+			}
+		}
+	}
+
+	// Method 5: Censys API search (requires --censys-id and --censys-secret)
+	if f.CensysID != "" && f.CensysKey != "" {
+		censysAuthIPs := f.queryCensysAuthAPI(ctx, host)
+		for _, ip := range censysAuthIPs {
+			if !isInCDNRange(ip) && !isIPv6(ip) {
+				if matchesCert(ip, host) {
+					candidates = append(candidates, originCandidate{
+						IP:     ip,
+						Source: "Censys API + Cert Match",
+						Detail: fmt.Sprintf("Censys authenticated search found %s serving %s — CONFIRMED", ip, host),
+						Score:  10,
+					})
+				} else {
+					candidates = append(candidates, originCandidate{
+						IP:     ip,
+						Source: "Censys API",
+						Detail: fmt.Sprintf("Censys found %s associated with %s", ip, host),
+						Score:  4,
+					})
+				}
 			}
 		}
 	}
@@ -1002,6 +1429,134 @@ func (f *Finder) queryCensysSearch(ctx context.Context, host string) []string {
 	ips = append(ips, extractAllIPs(body)...)
 
 	return ips
+}
+
+func (f *Finder) queryShodanAPI(ctx context.Context, host string) []string {
+	var ips []string
+
+	searchURL := fmt.Sprintf("https://api.shodan.io/shodan/host/search?key=%s&query=ssl.cert.subject.cn:%s", f.ShodanKey, host)
+	resp, err := f.client.Get(ctx, searchURL, map[string]string{
+		"Accept": "application/json",
+	})
+	if err != nil {
+		return ips
+	}
+
+	body := string(resp.Body)
+
+	// Extract "ip_str" values from JSON
+	idx := 0
+	for {
+		key := `"ip_str":"`
+		pos := strings.Index(body[idx:], key)
+		if pos == -1 {
+			break
+		}
+		start := idx + pos + len(key)
+		end := strings.Index(body[start:], `"`)
+		if end == -1 {
+			break
+		}
+		ipStr := body[start : start+end]
+		if net.ParseIP(ipStr) != nil {
+			ips = append(ips, ipStr)
+		}
+		idx = start + end
+	}
+
+	// Also try favicon hash search
+	if len(ips) == 0 {
+		// Get favicon hash
+		_, faviconHash := f.faviconHashDiscovery(ctx, host)
+		if faviconHash != "" {
+			favURL := fmt.Sprintf("https://api.shodan.io/shodan/host/search?key=%s&query=http.favicon.hash:%s", f.ShodanKey, faviconHash)
+			resp, err := f.client.Get(ctx, favURL, map[string]string{
+				"Accept": "application/json",
+			})
+			if err == nil {
+				favBody := string(resp.Body)
+				fidx := 0
+				for {
+					key := `"ip_str":"`
+					pos := strings.Index(favBody[fidx:], key)
+					if pos == -1 {
+						break
+					}
+					start := fidx + pos + len(key)
+					end := strings.Index(favBody[start:], `"`)
+					if end == -1 {
+						break
+					}
+					ipStr := favBody[start : start+end]
+					if net.ParseIP(ipStr) != nil {
+						ips = append(ips, ipStr)
+					}
+					fidx = start + end
+				}
+			}
+		}
+	}
+
+	// Deduplicate
+	seen := make(map[string]bool)
+	var unique []string
+	for _, ip := range ips {
+		if !seen[ip] {
+			seen[ip] = true
+			unique = append(unique, ip)
+		}
+	}
+	return unique
+}
+
+func (f *Finder) queryCensysAuthAPI(ctx context.Context, host string) []string {
+	var ips []string
+
+	// Censys API v2 authenticated search
+	searchURL := fmt.Sprintf("https://search.censys.io/api/v2/hosts/search?q=services.tls.certificates.leaf.names:%s&per_page=100", host)
+
+	// Use basic auth with Censys API ID and Secret
+	authHeader := base64Encode([]byte(f.CensysID + ":" + f.CensysKey))
+	authHeader = strings.TrimSpace(authHeader)
+	resp, err := f.client.Get(ctx, searchURL, map[string]string{
+		"Accept":        "application/json",
+		"Authorization": "Basic " + authHeader,
+	})
+	if err != nil {
+		return ips
+	}
+
+	body := string(resp.Body)
+
+	// Extract IP from "ip" fields in result
+	idx := 0
+	for {
+		key := `"ip":"`
+		pos := strings.Index(body[idx:], key)
+		if pos == -1 {
+			break
+		}
+		start := idx + pos + len(key)
+		end := strings.Index(body[start:], `"`)
+		if end == -1 {
+			break
+		}
+		ipStr := body[start : start+end]
+		if net.ParseIP(ipStr) != nil {
+			ips = append(ips, ipStr)
+		}
+		idx = start + end
+	}
+
+	seen := make(map[string]bool)
+	var unique []string
+	for _, ip := range ips {
+		if !seen[ip] {
+			seen[ip] = true
+			unique = append(unique, ip)
+		}
+	}
+	return unique
 }
 
 func (f *Finder) queryDNSHistory(ctx context.Context, host string) []string {

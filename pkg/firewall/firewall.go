@@ -91,6 +91,25 @@ func (inf *Inferrer) Infer(ctx context.Context) scanner.ModuleResult {
 		return result
 	}
 
+	// SPA detection: check if random 404 path returns 200 with similar body
+	isSPA := false
+	spaURL := strings.TrimRight(inf.target, "/") + fmt.Sprintf("/silhouette-fw-spa-%d", time.Now().UnixNano()%99999)
+	spaResp, err := inf.client.Get(ctx, spaURL, nil)
+	if err == nil && spaResp.StatusCode == 200 {
+		bl, sl := len(baseline.Body), len(spaResp.Body)
+		diff := bl - sl
+		if diff < 0 {
+			diff = -diff
+		}
+		threshold := bl / 10
+		if threshold < 50 {
+			threshold = 50
+		}
+		if diff < threshold {
+			isSPA = true
+		}
+	}
+
 	ruleMap := make(map[string][]testResult)
 
 	for _, test := range ruleTests {
@@ -102,6 +121,11 @@ func (inf *Inferrer) Infer(ctx context.Context) scanner.ModuleResult {
 		}
 
 		tr := inf.runTest(ctx, test, baseline)
+		// For SPA: path tests that return 200 with similar body are false positives
+		if isSPA && test.Category == "path" && !tr.Blocked && tr.StatusCode == 200 {
+			tr.Blocked = false
+			tr.StatusCode = 0 // mark as inconclusive
+		}
 		ruleMap[test.Category] = append(ruleMap[test.Category], tr)
 	}
 
@@ -280,6 +304,9 @@ func (inf *Inferrer) analyzePathRules(results []testResult) []scanner.Finding {
 	for _, r := range results {
 		if r.Blocked {
 			blocked = append(blocked, r.Name)
+		} else if r.StatusCode == 0 {
+			// SPA inconclusive — skip
+			continue
 		} else if r.StatusCode == 200 || r.StatusCode == 301 || r.StatusCode == 302 {
 			accessible = append(accessible, fmt.Sprintf("%s (→%d)", r.Name, r.StatusCode))
 		}

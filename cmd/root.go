@@ -47,14 +47,17 @@ var (
 	timeout   int
 	threads   int
 	userAgent string
-	proxy     string
-	insecure  bool
-	modules   string
-	verbose   bool
-	quiet     bool
-	outputFmt string
-	outFile   string
-	rateLimit int
+	proxy       string
+	insecure    bool
+	modules     string
+	verbose     bool
+	quiet       bool
+	outputFmt   string
+	outFile     string
+	rateLimit   int
+	shodanKey   string
+	censysID    string
+	censysSecret string
 )
 
 var rootCmd = &cobra.Command{
@@ -97,6 +100,9 @@ func init() {
 	rootCmd.Flags().StringVarP(&outputFmt, "output", "o", "text", "Output format: text, json, html")
 	rootCmd.Flags().StringVarP(&outFile, "file", "f", "", "Write output to file")
 	rootCmd.Flags().IntVar(&rateLimit, "rate-limit", 100, "Minimum milliseconds between requests")
+	rootCmd.Flags().StringVar(&shodanKey, "shodan-key", "", "Shodan API key for SSL cert search (origin module)")
+	rootCmd.Flags().StringVar(&censysID, "censys-id", "", "Censys API ID for cert search (origin module)")
+	rootCmd.Flags().StringVar(&censysSecret, "censys-secret", "", "Censys API secret for cert search (origin module)")
 
 	rootCmd.MarkFlagRequired("target")
 }
@@ -208,7 +214,23 @@ func runScan(cmd *cobra.Command, args []string) error {
 			s.AddModule(scanner.WrapModule("subdomain", subdomain.New(target, time.Duration(timeout)*time.Second, verbose).Enumerate))
 		}},
 		{"origin", "Origin IP Discovery", func() {
-			s.AddModule(scanner.WrapModule("origin", origin.New(client, target, time.Duration(timeout)*time.Second, verbose).Discover))
+			finder := origin.New(client, target, time.Duration(timeout)*time.Second, verbose)
+			if shodanKey != "" {
+				finder.ShodanKey = shodanKey
+			} else if key := os.Getenv("SHODAN_API_KEY"); key != "" {
+				finder.ShodanKey = key
+			}
+			if censysID != "" {
+				finder.CensysID = censysID
+			} else if id := os.Getenv("CENSYS_API_ID"); id != "" {
+				finder.CensysID = id
+			}
+			if censysSecret != "" {
+				finder.CensysKey = censysSecret
+			} else if secret := os.Getenv("CENSYS_API_SECRET"); secret != "" {
+				finder.CensysKey = secret
+			}
+			s.AddModule(scanner.WrapModule("origin", finder.Discover))
 		}},
 	}
 
