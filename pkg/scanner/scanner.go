@@ -110,6 +110,10 @@ func (s *Scanner) buildSummary(result *ScanResult) map[string]string {
 				summary["server"] = f.Value
 			case f.Category == "tls" && f.Name == "TLS Version":
 				summary["tls_version"] = f.Value
+			case f.Category == "origin_found":
+				summary["origin_ip"] = f.Value
+			case f.Category == "origin_ports" && f.Value != "":
+				summary["origin_ports"] = f.Value
 			}
 		}
 	}

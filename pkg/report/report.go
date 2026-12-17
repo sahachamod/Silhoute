@@ -12,187 +12,218 @@ import (
 )
 
 var (
-	titleColor   = color.New(color.FgHiCyan, color.Bold)
-	moduleColor  = color.New(color.FgHiYellow, color.Bold)
-	findColor    = color.New(color.FgHiWhite, color.Bold)
-	valColor     = color.New(color.FgHiGreen)
-	warnColor    = color.New(color.FgHiRed, color.Bold)
-	critColor    = color.New(color.FgHiRed)
-	dimColor     = color.New(color.FgHiBlack)
-	infoColor    = color.New(color.FgHiBlue)
-	successColor = color.New(color.FgHiGreen, color.Bold)
-	tagCertain   = color.New(color.BgGreen, color.FgBlack, color.Bold)
-	tagHigh      = color.New(color.BgCyan, color.FgBlack, color.Bold)
-	tagMed       = color.New(color.BgYellow, color.FgBlack, color.Bold)
-	tagLow       = color.New(color.BgRed, color.FgWhite, color.Bold)
-	headerColor  = color.New(color.FgHiMagenta, color.Bold)
-	sepColor     = color.New(color.FgHiBlack)
-	bypassOK     = color.New(color.FgHiGreen, color.Bold)
-	bypassFail   = color.New(color.FgHiRed, color.Bold)
-	evidenceColor = color.New(color.FgCyan)
+	cyan       = color.New(color.FgHiCyan, color.Bold)
+	yellow     = color.New(color.FgHiYellow, color.Bold)
+	white      = color.New(color.FgHiWhite, color.Bold)
+	green      = color.New(color.FgHiGreen, color.Bold)
+	greenDim   = color.New(color.FgGreen)
+	red        = color.New(color.FgHiRed, color.Bold)
+	redDim     = color.New(color.FgRed)
+	magenta    = color.New(color.FgHiMagenta, color.Bold)
+	blue       = color.New(color.FgHiBlue, color.Bold)
+	dim        = color.New(color.FgHiBlack)
+	orangeWarn = color.New(color.FgYellow, color.Bold)
+	grayText   = color.New(color.FgWhite)
 )
 
 func WriteText(w io.Writer, result *scanner.ScanResult) {
 	fmt.Fprintln(w)
 
-	titleColor.Fprintf(w, "  ╔════════════════════════════════════════════════════════════════╗\n")
-	titleColor.Fprintf(w, "  ║              SILHOUETTE — Full Scan Report                    ║\n")
-	titleColor.Fprintf(w, "  ╚════════════════════════════════════════════════════════════════╝\n")
+	// Header
+	cyan.Fprintln(w, "  ══════════════════════════════════════════════════════════════")
+	cyan.Fprintln(w, "   SILHOUETTE v3.0 — Infrastructure Security Profile")
+	cyan.Fprintln(w, "  ══════════════════════════════════════════════════════════════")
 	fmt.Fprintln(w)
 
-	headerColor.Fprintf(w, "  ┌─── Target Information ───────────────────────────────────────┐\n")
-	fmt.Fprintf(w, "  │  Target   : ")
-	valColor.Fprintf(w, "%-50s", result.Target)
-	fmt.Fprintln(w, "│")
+	// Target info - compact
+	dim.Fprintf(w, "   TARGET  ")
+	white.Fprintln(w, result.Target)
 	if result.IP != "" {
-		fmt.Fprintf(w, "  │  IP       : ")
-		valColor.Fprintf(w, "%-50s", result.IP)
-		fmt.Fprintln(w, "│")
+		dim.Fprintf(w, "   IP      ")
+		grayText.Fprintln(w, result.IP)
 	}
-	fmt.Fprintf(w, "  │  Duration : ")
-	valColor.Fprintf(w, "%-50s", fmt.Sprintf("%.2f seconds", result.Duration))
-	fmt.Fprintln(w, "│")
-	fmt.Fprintf(w, "  │  Requests : ")
-	valColor.Fprintf(w, "%-50s", fmt.Sprintf("%d", result.RequestCount))
-	fmt.Fprintln(w, "│")
-	headerColor.Fprintf(w, "  └─────────────────────────────────────────────────────────────┘\n")
+	dim.Fprintf(w, "   SCAN    ")
+	grayText.Fprintf(w, "%d modules  •  %d requests  •  %.1fs\n", len(result.Modules), result.RequestCount, result.Duration)
 	fmt.Fprintln(w)
 
+	// Quick summary bar
 	if len(result.Summary) > 0 {
-		headerColor.Fprintf(w, "  ┌─── Quick Summary ────────────────────────────────────────────┐\n")
-		summaryOrder := []struct{ key, label string }{
-			{"waf", "WAF"},
-			{"cdn", "CDN"},
-			{"server", "Server"},
-			{"tls_version", "TLS"},
-			{"total_findings", "Findings"},
+		dim.Fprintf(w, "   ")
+		keys := []struct{ k, label string }{
+			{"waf", "WAF"}, {"cdn", "CDN"}, {"server", "Server"}, {"tls_version", "TLS"},
 		}
-		for _, s := range summaryOrder {
-			if val, ok := result.Summary[s.key]; ok {
-				fmt.Fprintf(w, "  │  %-10s: ", s.label)
-				valColor.Fprintf(w, "%-52s", val)
-				fmt.Fprintln(w, "│")
+		for i, kv := range keys {
+			if val, ok := result.Summary[kv.k]; ok {
+				if i > 0 {
+					dim.Fprintf(w, "  │  ")
+				}
+				dim.Fprintf(w, "%s ", kv.label)
+				green.Fprintf(w, "%s", val)
 			}
 		}
-		headerColor.Fprintf(w, "  └─────────────────────────────────────────────────────────────┘\n")
+		fmt.Fprintln(w)
+
+		// Origin IP — highlighted prominently
+		if originIP, ok := result.Summary["origin_ip"]; ok {
+			fmt.Fprintln(w)
+			red.Fprintf(w, "   ⚡ REAL SERVER IP: %s", originIP)
+			if ports, ok := result.Summary["origin_ports"]; ok {
+				dim.Fprintf(w, "  (%s)", ports)
+			}
+			fmt.Fprintln(w)
+		}
 		fmt.Fprintln(w)
 	}
 
+	// Count criticals for summary
+	critCount := 0
+	warnCount := 0
+	okCount := 0
 	totalFindings := 0
 	for _, mod := range result.Modules {
-		totalFindings += len(mod.Findings)
+		for _, f := range mod.Findings {
+			totalFindings++
+			sev := classifySeverity(f)
+			switch sev {
+			case "critical":
+				critCount++
+			case "warning":
+				warnCount++
+			case "success":
+				okCount++
+			}
+		}
 	}
 
-	for mi, mod := range result.Modules {
-		modNum := mi + 1
+	// Risk bar
+	dim.Fprintf(w, "   RISK    ")
+	if critCount > 0 {
+		red.Fprintf(w, "■ %d CRITICAL  ", critCount)
+	}
+	if warnCount > 0 {
+		orangeWarn.Fprintf(w, "■ %d WARNING  ", warnCount)
+	}
+	if okCount > 0 {
+		greenDim.Fprintf(w, "■ %d OK  ", okCount)
+	}
+	dim.Fprintf(w, "■ %d TOTAL", totalFindings)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w)
 
+	cyan.Fprintln(w, "  ──────────────────────────────────────────────────────────────")
+	fmt.Fprintln(w)
+
+	// Modules
+	for i, mod := range result.Modules {
+		writeModule(w, mod, i+1, len(result.Modules))
+	}
+
+	// Footer
+	fmt.Fprintln(w)
+	cyan.Fprintln(w, "  ══════════════════════════════════════════════════════════════")
+	dim.Fprintf(w, "   COMPLETE  ")
+	grayText.Fprintf(w, "%d findings  •  %d modules  •  %.1fs  •  %d requests\n",
+		totalFindings, len(result.Modules), result.Duration, result.RequestCount)
+	cyan.Fprintln(w, "  ══════════════════════════════════════════════════════════════")
+	fmt.Fprintln(w)
+}
+
+func writeModule(w io.Writer, mod scanner.ModuleResult, num, total int) {
+	// Module header
+	yellow.Fprintf(w, "   [%02d/%02d] %s", num, total, strings.ToUpper(mod.Module))
+	if mod.Error == "" && len(mod.Findings) > 0 {
+		dim.Fprintf(w, "  (%d findings, %.1fs)", len(mod.Findings), mod.Duration)
+	}
+	fmt.Fprintln(w)
+
+	if mod.Error != "" {
+		red.Fprintf(w, "          ERROR: %s\n", mod.Error)
 		fmt.Fprintln(w)
-		moduleColor.Fprintf(w, "  ╭──────────────────────────────────────────────────────────────╮\n")
-		moduleColor.Fprintf(w, "  │  [%02d/%02d] %-52s │\n", modNum, len(result.Modules), strings.ToUpper(mod.Module))
-		moduleColor.Fprintf(w, "  ├──────────────────────────────────────────────────────────────┤\n")
+		return
+	}
 
-		if mod.Error != "" {
-			warnColor.Fprintf(w, "  │  ✗ ERROR: %-52s │\n", mod.Error)
-			moduleColor.Fprintf(w, "  ╰──────────────────────────────────────────────────────────────╯\n")
-			continue
-		}
+	if len(mod.Findings) == 0 {
+		dim.Fprintln(w, "          No findings")
+		fmt.Fprintln(w)
+		return
+	}
 
-		if len(mod.Findings) == 0 {
-			dimColor.Fprintf(w, "  │  No findings                                                │\n")
-			moduleColor.Fprintf(w, "  ╰──────────────────────────────────────────────────────────────╯\n")
-			continue
-		}
-
-		fmt.Fprintf(w, "  │  Findings: ")
-		valColor.Fprintf(w, "%-10d", len(mod.Findings))
-		fmt.Fprintf(w, "Duration: ")
-		valColor.Fprintf(w, "%.2fs", mod.Duration)
-		fmt.Fprintf(w, "                            │\n")
-		moduleColor.Fprintf(w, "  ├──────────────────────────────────────────────────────────────┤\n")
-
-		for fi, f := range mod.Findings {
-			confTag := formatConfTag(f.Confidence)
-			severity := classifySeverity(f)
-
-			fmt.Fprintf(w, "  │                                                              │\n")
-
-			sevIcon := "●"
-			if severity == "critical" {
-				sevIcon = "✗"
-				critColor.Fprintf(w, "  │  %s ", sevIcon)
-			} else if severity == "warning" {
-				sevIcon = "▲"
-				warnColor.Fprintf(w, "  │  %s ", sevIcon)
-			} else if severity == "success" {
-				sevIcon = "✓"
-				successColor.Fprintf(w, "  │  %s ", sevIcon)
-			} else {
-				infoColor.Fprintf(w, "  │  %s ", sevIcon)
-			}
-
-			findColor.Fprintf(w, "%s", f.Name)
-			if f.Value != "" {
-				fmt.Fprintf(w, ": ")
-				if severity == "critical" {
-					critColor.Fprintf(w, "%s", f.Value)
-				} else if severity == "success" {
-					successColor.Fprintf(w, "%s", f.Value)
-				} else {
-					valColor.Fprintf(w, "%s", f.Value)
-				}
-			}
-			fmt.Fprintln(w)
-
-			fmt.Fprintf(w, "  │    ")
-			confTag(w)
-			fmt.Fprintln(w)
-
-			if f.Details != "" {
-				lines := wrapText(f.Details, 58)
-				for _, line := range lines {
-					dimColor.Fprintf(w, "  │    %s\n", line)
-				}
-			}
-
-			if len(f.Evidence) > 0 {
-				for _, e := range f.Evidence {
-					if strings.HasPrefix(e, "[BYPASS]") {
-						bypassFail.Fprintf(w, "  │      ⚡ ")
-						fmt.Fprintf(w, "%s\n", e[9:])
-					} else if strings.HasPrefix(e, "[BLOCKED]") {
-						warnColor.Fprintf(w, "  │      ✗ ")
-						fmt.Fprintf(w, "%s\n", e[10:])
-					} else if strings.HasPrefix(e, "[HELD]") {
-						successColor.Fprintf(w, "  │      ✓ ")
-						fmt.Fprintf(w, "%s\n", e[7:])
-					} else if strings.HasPrefix(e, "[ERROR]") {
-						warnColor.Fprintf(w, "  │      ✗ ")
-						fmt.Fprintf(w, "%s\n", e[8:])
-					} else {
-						evidenceColor.Fprintf(w, "  │      ‣ ")
-						fmt.Fprintf(w, "%s\n", e)
-					}
-				}
-			}
-
-			if fi < len(mod.Findings)-1 {
-				sepColor.Fprintf(w, "  │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄│\n")
-			}
-		}
-
-		fmt.Fprintf(w, "  │                                                              │\n")
-		moduleColor.Fprintf(w, "  ╰──────────────────────────────────────────────────────────────╯\n")
+	for _, f := range mod.Findings {
+		writeFinding(w, f)
 	}
 
 	fmt.Fprintln(w)
-	titleColor.Fprintf(w, "  ╔════════════════════════════════════════════════════════════════╗\n")
-	titleColor.Fprintf(w, "  ║  Scan Complete                                                ║\n")
-	titleColor.Fprintf(w, "  ║  Total Findings: %-44d ║\n", totalFindings)
-	titleColor.Fprintf(w, "  ║  Modules Run   : %-44d ║\n", len(result.Modules))
-	titleColor.Fprintf(w, "  ║  Duration      : %-44s ║\n", fmt.Sprintf("%.2f seconds", result.Duration))
-	titleColor.Fprintf(w, "  ║  Requests      : %-44d ║\n", result.RequestCount)
-	titleColor.Fprintf(w, "  ╚════════════════════════════════════════════════════════════════╝\n")
-	fmt.Fprintln(w)
+}
+
+func writeFinding(w io.Writer, f scanner.Finding) {
+	sev := classifySeverity(f)
+	conf := confLabel(f.Confidence)
+
+	// Icon + name + value + confidence — all on one line
+	switch sev {
+	case "critical":
+		red.Fprintf(w, "      ✗ ")
+	case "warning":
+		orangeWarn.Fprintf(w, "      ▲ ")
+	case "success":
+		green.Fprintf(w, "      ✓ ")
+	default:
+		blue.Fprintf(w, "      ● ")
+	}
+
+	white.Fprintf(w, "%s", f.Name)
+	if f.Value != "" {
+		dim.Fprintf(w, ": ")
+		switch sev {
+		case "critical":
+			red.Fprintf(w, "%s", f.Value)
+		case "success":
+			greenDim.Fprintf(w, "%s", f.Value)
+		default:
+			grayText.Fprintf(w, "%s", f.Value)
+		}
+	}
+	dim.Fprintf(w, "  [%s]\n", conf)
+
+	// Details
+	if f.Details != "" {
+		dim.Fprintf(w, "        %s\n", f.Details)
+	}
+
+	// Evidence
+	if len(f.Evidence) > 0 {
+		for _, e := range f.Evidence {
+			writeEvidence(w, e)
+		}
+	}
+}
+
+func writeEvidence(w io.Writer, e string) {
+	prefix := e
+	if len(e) > 9 {
+		prefix = e[:9]
+	}
+
+	switch {
+	case strings.HasPrefix(e, "[BYPASS]"):
+		red.Fprintf(w, "          ⚡ ")
+		grayText.Fprintln(w, strings.TrimSpace(e[8:]))
+	case strings.HasPrefix(e, "[BLOCKED]"):
+		redDim.Fprintf(w, "          ✗ ")
+		grayText.Fprintln(w, strings.TrimSpace(e[9:]))
+	case strings.HasPrefix(e, "[HELD]"):
+		greenDim.Fprintf(w, "          ✓ ")
+		grayText.Fprintln(w, strings.TrimSpace(e[6:]))
+	case strings.HasPrefix(e, "[ERROR]"):
+		redDim.Fprintf(w, "          ✗ ")
+		grayText.Fprintln(w, strings.TrimSpace(e[7:]))
+	case strings.Contains(prefix, "→") || strings.HasPrefix(e, "Header") || strings.HasPrefix(e, "Baseline"):
+		dim.Fprintf(w, "          → ")
+		grayText.Fprintln(w, e)
+	default:
+		dim.Fprintf(w, "          · ")
+		grayText.Fprintln(w, e)
+	}
 }
 
 func WriteJSON(w io.Writer, result *scanner.ScanResult) error {
@@ -201,20 +232,18 @@ func WriteJSON(w io.Writer, result *scanner.ScanResult) error {
 	return encoder.Encode(result)
 }
 
-func formatConfTag(c scanner.Confidence) func(io.Writer) {
-	return func(w io.Writer) {
-		switch c {
-		case scanner.ConfCertain:
-			tagCertain.Fprintf(w, " CERTAIN ")
-		case scanner.ConfHigh:
-			tagHigh.Fprintf(w, " HIGH ")
-		case scanner.ConfMedium:
-			tagMed.Fprintf(w, " MEDIUM ")
-		case scanner.ConfLow:
-			tagLow.Fprintf(w, " LOW ")
-		default:
-			dimColor.Fprintf(w, " UNKNOWN ")
-		}
+func confLabel(c scanner.Confidence) string {
+	switch c {
+	case scanner.ConfCertain:
+		return "CERTAIN"
+	case scanner.ConfHigh:
+		return "HIGH"
+	case scanner.ConfMedium:
+		return "MEDIUM"
+	case scanner.ConfLow:
+		return "LOW"
+	default:
+		return "?"
 	}
 }
 
@@ -223,58 +252,44 @@ func classifySeverity(f scanner.Finding) string {
 	val := strings.ToLower(f.Value)
 	cat := strings.ToLower(f.Category)
 
-	if strings.Contains(cat, "bypass_confirmed") || strings.Contains(val, "bypass") {
+	if strings.Contains(cat, "bypass_confirmed") {
 		return "critical"
 	}
-	if strings.Contains(name, "sensitive") || strings.Contains(name, "accessible") {
-		if strings.Contains(val, "0") || val == "" {
-			return "info"
-		}
+	if strings.Contains(name, "real origin ip") {
 		return "critical"
 	}
-	if strings.Contains(name, "coverage gap") || strings.Contains(name, "not blocked") {
+	if strings.Contains(name, "sensitive paths accessible") || strings.Contains(name, "sensitive subdomains") {
+		return "critical"
+	}
+	if strings.Contains(name, "coverage gap") {
+		return "warning"
+	}
+	if strings.Contains(name, "not blocked") {
+		return "warning"
+	}
+	if strings.Contains(name, "error page") && strings.Contains(val, "200") {
 		return "warning"
 	}
 	if strings.Contains(val, "properly configured") || strings.Contains(val, "none effective") ||
-		strings.Contains(val, "all encoded variants blocked") || strings.Contains(val, "high") ||
-		strings.Contains(val, "no payload bypasses") {
+		strings.Contains(val, "all encoded variants blocked") || strings.Contains(val, "no payload bypasses") {
 		return "success"
 	}
-	if strings.Contains(name, "blocked") || strings.Contains(name, "resilience") {
+	if strings.Contains(name, "resilience") && strings.Contains(val, "high") {
 		return "success"
 	}
-	if strings.Contains(name, "error") || strings.Contains(val, "critical") || strings.Contains(val, "weak") {
-		return "critical"
-	}
-	if strings.Contains(name, "score") {
-		if strings.Contains(val, "A") || strings.Contains(val, "B") {
+	if strings.Contains(name, "blocked") && !strings.Contains(name, "not") {
+		if strings.Contains(cat, "bypass_baseline") || strings.Contains(cat, "firewall") {
 			return "success"
 		}
-		if strings.Contains(val, "D") || strings.Contains(val, "F") {
+	}
+	if strings.Contains(name, "score") {
+		if strings.Contains(val, "(4/") || strings.Contains(val, "(3/") || strings.Contains(val, "(2/") || strings.Contains(val, "(1/") || strings.Contains(val, "(0/") {
+			return "warning"
+		}
+		if strings.Contains(val, "d ") || strings.Contains(val, "f ") {
 			return "critical"
 		}
-		return "warning"
 	}
 
 	return "info"
-}
-
-func wrapText(s string, width int) []string {
-	if len(s) <= width {
-		return []string{s}
-	}
-	var lines []string
-	for len(s) > 0 {
-		if len(s) <= width {
-			lines = append(lines, s)
-			break
-		}
-		idx := strings.LastIndex(s[:width], " ")
-		if idx == -1 {
-			idx = width
-		}
-		lines = append(lines, s[:idx])
-		s = strings.TrimLeft(s[idx:], " ")
-	}
-	return lines
 }

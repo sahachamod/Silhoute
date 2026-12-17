@@ -2,9 +2,13 @@ package origin
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
+	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/darkcipher/silhouette/pkg/httpclient"
@@ -238,6 +242,61 @@ func (f *Finder) Discover(ctx context.Context) scanner.ModuleResult {
 			Details:    fmt.Sprintf("[%s] Origin server IP found with score %d/10 from multiple sources", confLabel, bestScore),
 			Evidence:   allEvidence,
 		})
+
+		// Port scan the real origin IP
+		openPorts := f.scanOriginPorts(ctx, bestIP)
+		if len(openPorts) > 0 {
+			portEvidence := make([]string, 0, len(openPorts))
+			for _, p := range openPorts {
+				entry := fmt.Sprintf("%d/tcp (%s)", p.port, p.service)
+				if p.banner != "" {
+					entry += fmt.Sprintf(" — %s", p.banner)
+				}
+				portEvidence = append(portEvidence, entry)
+			}
+			result.Findings = append(result.Findings, scanner.Finding{
+				Category:   "origin_ports",
+				Name:       "Origin Server Open Ports",
+				Value:      fmt.Sprintf("%d ports open on %s", len(openPorts), bestIP),
+				Confidence: scanner.ConfCertain,
+				Details:    "Direct port scan of the real origin IP (bypassing CDN)",
+				Evidence:   portEvidence,
+			})
+
+			// Flag dangerous ports
+			dangerous := map[int]string{
+				21: "FTP — may allow anonymous login", 22: "SSH — brute force target",
+				23: "Telnet — plaintext, no encryption", 445: "SMB — lateral movement",
+				3306: "MySQL — if exposed, database at risk", 5432: "PostgreSQL — if exposed, database at risk",
+				3389: "RDP — brute force / BlueKeep", 6379: "Redis — often unauthenticated",
+				9200: "Elasticsearch — often unauthenticated", 27017: "MongoDB — often unauthenticated",
+				2375: "Docker API — remote code execution", 11211: "Memcached — amplification",
+				5900: "VNC — brute force target",
+			}
+			for _, p := range openPorts {
+				if note, ok := dangerous[p.port]; ok {
+					result.Findings = append(result.Findings, scanner.Finding{
+						Category:   "origin_risk",
+						Name:       fmt.Sprintf("Origin High-Risk Port: %d", p.port),
+						Value:      p.service,
+						Confidence: scanner.ConfCertain,
+						Details:    fmt.Sprintf("EXPOSED ON REAL SERVER: %s", note),
+					})
+				}
+			}
+		} else {
+			result.Findings = append(result.Findings, scanner.Finding{
+				Category:   "origin_ports",
+				Name:       "Origin Server Ports",
+				Value:      "No common ports open or filtered",
+				Confidence: scanner.ConfMedium,
+				Details:    fmt.Sprintf("Port scan of %s returned no open ports — firewall may be filtering", bestIP),
+			})
+		}
+
+		// Direct HTTP probe of origin
+		httpFindings := f.probeOriginHTTP(ctx, bestIP, host)
+		result.Findings = append(result.Findings, httpFindings...)
 	}
 
 	for ip, c := range ipScores {
@@ -647,6 +706,201 @@ func identifyCDN(ipStr string) string {
 
 func isIPv6(ip string) bool {
 	return strings.Contains(ip, ":")
+}
+
+type originPort struct {
+	port    int
+	service string
+	banner  string
+}
+
+var originScanPorts = map[int]string{
+	21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS",
+	80: "HTTP", 110: "POP3", 143: "IMAP", 443: "HTTPS", 445: "SMB",
+	993: "IMAPS", 995: "POP3S", 1433: "MSSQL", 1521: "Oracle",
+	2049: "NFS", 2375: "Docker", 3000: "Grafana", 3306: "MySQL",
+	3389: "RDP", 4443: "HTTPS-Alt", 5432: "PostgreSQL", 5900: "VNC",
+	5601: "Kibana", 6379: "Redis", 6443: "K8s-API", 8000: "HTTP-Dev",
+	8080: "HTTP-Alt", 8443: "HTTPS-Alt", 8888: "HTTP-Alt2",
+	9090: "Console", 9200: "Elasticsearch", 9443: "VSphere",
+	11211: "Memcached", 27017: "MongoDB",
+}
+
+func (f *Finder) scanOriginPorts(ctx context.Context, ip string) []originPort {
+	var (
+		mu   sync.Mutex
+		wg   sync.WaitGroup
+		sem  = make(chan struct{}, 50)
+		open []originPort
+	)
+
+	for port, service := range originScanPorts {
+		select {
+		case <-ctx.Done():
+			return open
+		default:
+		}
+
+		wg.Add(1)
+		sem <- struct{}{}
+
+		go func(p int, svc string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			addr := fmt.Sprintf("%s:%d", ip, p)
+			conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			op := originPort{port: p, service: svc}
+
+			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 512)
+			n, err := conn.Read(buf)
+			if err == nil && n > 0 {
+				banner := strings.TrimSpace(string(buf[:n]))
+				banner = strings.Map(func(r rune) rune {
+					if r < 32 || r > 126 {
+						return -1
+					}
+					return r
+				}, banner)
+				if len(banner) > 100 {
+					banner = banner[:100]
+				}
+				op.banner = banner
+			}
+
+			mu.Lock()
+			open = append(open, op)
+			mu.Unlock()
+		}(port, service)
+	}
+
+	wg.Wait()
+	sort.Slice(open, func(i, j int) bool { return open[i].port < open[j].port })
+	return open
+}
+
+func (f *Finder) probeOriginHTTP(ctx context.Context, originIP, originalHost string) []scanner.Finding {
+	var findings []scanner.Finding
+
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return net.DialTimeout("tcp", fmt.Sprintf("%s:443", originIP), 5*time.Second)
+		},
+	}
+	directClient := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+originalHost+"/", nil)
+	if err != nil {
+		return findings
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+
+	resp, err := directClient.Do(req)
+	if err != nil {
+		// Try HTTP instead
+		transport80 := &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return net.DialTimeout("tcp", fmt.Sprintf("%s:80", originIP), 5*time.Second)
+			},
+		}
+		client80 := &http.Client{Transport: transport80, Timeout: 10 * time.Second}
+		req80, _ := http.NewRequestWithContext(ctx, "GET", "http://"+originalHost+"/", nil)
+		if req80 != nil {
+			req80.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+			resp, err = client80.Do(req80)
+		}
+		if err != nil {
+			findings = append(findings, scanner.Finding{
+				Category:   "origin_http",
+				Name:       "Direct HTTP Probe",
+				Value:      "Connection refused",
+				Confidence: scanner.ConfCertain,
+				Details:    fmt.Sprintf("Cannot connect to %s directly — origin may require CDN routing or firewall blocks direct access", originIP),
+			})
+			return findings
+		}
+	}
+	defer resp.Body.Close()
+
+	evidence := []string{
+		fmt.Sprintf("Direct URL: https://%s → routed to %s", originalHost, originIP),
+		fmt.Sprintf("Status: HTTP %d %s", resp.StatusCode, resp.Status),
+		fmt.Sprintf("Server: %s", resp.Header.Get("Server")),
+	}
+
+	// Collect exposed headers
+	interestingHeaders := []string{
+		"X-Powered-By", "Server", "X-AspNet-Version", "X-Runtime",
+		"X-Generator", "X-Drupal-Cache", "X-WordPress",
+		"X-Request-Id", "X-Correlation-Id",
+	}
+	for _, h := range interestingHeaders {
+		if v := resp.Header.Get(h); v != "" {
+			evidence = append(evidence, fmt.Sprintf("%s: %s", h, v))
+		}
+	}
+
+	name := "Origin Direct Access"
+	detail := fmt.Sprintf("Origin server at %s responds to direct HTTP requests (CDN bypassed)", originIP)
+	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+		name = "Origin Directly Accessible"
+		detail = fmt.Sprintf("CRITICAL: Origin server at %s serves content directly — CDN/WAF can be completely bypassed", originIP)
+	} else if resp.StatusCode == 403 {
+		detail = fmt.Sprintf("Origin at %s returns 403 for direct access — may have IP whitelist", originIP)
+	} else if resp.StatusCode >= 500 {
+		detail = fmt.Sprintf("Origin at %s returns server error — may not expect direct connections", originIP)
+	}
+
+	findings = append(findings, scanner.Finding{
+		Category:   "origin_http",
+		Name:       name,
+		Value:      fmt.Sprintf("HTTP %d on %s", resp.StatusCode, originIP),
+		Confidence: scanner.ConfCertain,
+		Details:    detail,
+		Evidence:   evidence,
+	})
+
+	// Try accessing without Host header (use IP directly)
+	reqDirect, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("https://%s/", originIP), nil)
+	if err == nil {
+		reqDirect.Header.Set("User-Agent", "Mozilla/5.0")
+		transportDirect := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+		clientDirect := &http.Client{Transport: transportDirect, Timeout: 10 * time.Second}
+		respDirect, err := clientDirect.Do(reqDirect)
+		if err == nil {
+			defer respDirect.Body.Close()
+			certInfo := ""
+			if respDirect.TLS != nil && len(respDirect.TLS.PeerCertificates) > 0 {
+				cert := respDirect.TLS.PeerCertificates[0]
+				certInfo = fmt.Sprintf("CN=%s, SANs=%s", cert.Subject.CommonName, strings.Join(cert.DNSNames, ", "))
+			}
+			directEvidence := []string{
+				fmt.Sprintf("Direct IP URL: https://%s/", originIP),
+				fmt.Sprintf("Status: HTTP %d", respDirect.StatusCode),
+				fmt.Sprintf("Server: %s", respDirect.Header.Get("Server")),
+			}
+			if certInfo != "" {
+				directEvidence = append(directEvidence, fmt.Sprintf("TLS Cert: %s", certInfo))
+			}
+			findings = append(findings, scanner.Finding{
+				Category:   "origin_direct_ip",
+				Name:       "Origin IP Direct TLS",
+				Value:      fmt.Sprintf("HTTP %d", respDirect.StatusCode),
+				Confidence: scanner.ConfCertain,
+				Details:    fmt.Sprintf("Direct HTTPS connection to %s without hostname", originIP),
+				Evidence:   directEvidence,
+			})
+		}
+	}
+
+	return findings
 }
 
 func extractIPFromValue(s string) string {
