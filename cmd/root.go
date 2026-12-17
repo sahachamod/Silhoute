@@ -21,6 +21,7 @@ import (
 	"github.com/darkcipher/silhouette/pkg/firewall"
 	"github.com/darkcipher/silhouette/pkg/httpclient"
 	"github.com/darkcipher/silhouette/pkg/jsintel"
+	"github.com/darkcipher/silhouette/pkg/origin"
 	"github.com/darkcipher/silhouette/pkg/portscan"
 	"github.com/darkcipher/silhouette/pkg/report"
 	"github.com/darkcipher/silhouette/pkg/scanner"
@@ -30,7 +31,7 @@ import (
 	"github.com/darkcipher/silhouette/pkg/waf"
 )
 
-const version = "2.5.0"
+const version = "3.0.0"
 
 var banner = `
    _____ _ _ _                      _   _
@@ -77,6 +78,7 @@ MODULES:
   cors      CORS misconfiguration testing
   portscan  TCP port scanning (60 common + extended ports)
   subdomain Subdomain enumeration (CT logs + brute force)
+  origin    Real origin IP discovery behind CDN/WAF
 
 Designed for penetration testers, red teamers, and security auditors.`,
 	RunE: runScan,
@@ -89,7 +91,7 @@ func init() {
 	rootCmd.Flags().StringVarP(&userAgent, "user-agent", "A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "User-Agent string")
 	rootCmd.Flags().StringVar(&proxy, "proxy", "", "HTTP/SOCKS proxy (e.g., http://127.0.0.1:8080)")
 	rootCmd.Flags().BoolVarP(&insecure, "insecure", "k", false, "Skip TLS certificate verification")
-	rootCmd.Flags().StringVarP(&modules, "modules", "m", "all", "Modules: all,waf,cdn,tls,stack,firewall,bypass,jsintel,dns,cloud,cors,portscan,subdomain")
+	rootCmd.Flags().StringVarP(&modules, "modules", "m", "all", "Modules: all,waf,cdn,tls,stack,firewall,bypass,jsintel,dns,cloud,cors,portscan,subdomain,origin")
 	rootCmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Verbose output")
 	rootCmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Quiet mode (minimal output)")
 	rootCmd.Flags().StringVarP(&outputFmt, "output", "o", "text", "Output format: text, json, html")
@@ -205,6 +207,9 @@ func runScan(cmd *cobra.Command, args []string) error {
 		{"subdomain", "Subdomain Enumeration", func() {
 			s.AddModule(scanner.WrapModule("subdomain", subdomain.New(target, time.Duration(timeout)*time.Second, verbose).Enumerate))
 		}},
+		{"origin", "Origin IP Discovery", func() {
+			s.AddModule(scanner.WrapModule("origin", origin.New(client, target, time.Duration(timeout)*time.Second, verbose).Discover))
+		}},
 	}
 
 	loaded := 0
@@ -263,11 +268,11 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 func parseModules(input string) map[string]bool {
 	all := map[string]bool{
-		"waf":      true,
-		"cdn":      true,
-		"tls":      true,
-		"stack":    true,
-		"firewall": true,
+		"waf":       true,
+		"cdn":       true,
+		"tls":       true,
+		"stack":     true,
+		"firewall":  true,
 		"bypass":    true,
 		"jsintel":   true,
 		"dns":       true,
@@ -275,6 +280,7 @@ func parseModules(input string) map[string]bool {
 		"cors":      true,
 		"portscan":  true,
 		"subdomain": true,
+		"origin":    true,
 	}
 
 	if input == "all" || input == "" {
