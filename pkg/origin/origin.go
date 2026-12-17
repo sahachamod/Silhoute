@@ -171,6 +171,20 @@ func (f *Finder) Discover(ctx context.Context) scanner.ModuleResult {
 	directCandidates := f.checkDirectConnect(ctx, host, cdnIPs)
 	candidates = append(candidates, directCandidates...)
 
+	// TLS cert verification: probe all candidate IPs to verify which ones actually
+	// serve the target domain's certificate (the real origin vs just a mail server)
+	certCandidates := f.verifyCertOnCandidates(ctx, host, candidates)
+	candidates = append(candidates, certCandidates...)
+
+	// Check if any discovered sibling IPs host the target domain cert
+	siblingCandidates := f.checkSiblingIPs(ctx, host, candidates)
+	candidates = append(candidates, siblingCandidates...)
+
+	// Censys-style search: query certificate transparency + search engines
+	// for IPs that serve the target's SSL certificate
+	censysCandidates := f.searchCertIPs(ctx, host, baseDomain)
+	candidates = append(candidates, censysCandidates...)
+
 	if len(candidates) == 0 {
 		result.Findings = append(result.Findings, scanner.Finding{
 			Category:   "origin_result",
@@ -337,6 +351,9 @@ func (f *Finder) Discover(ctx context.Context) scanner.ModuleResult {
 		fmt.Sprintf("Subdomain Resolution: %d candidate(s) from %d subdomains checked", len(subCandidates), len(originSubdomains)),
 		fmt.Sprintf("HTTP Header Leak Check: %d candidate(s)", len(headerCandidates)),
 		fmt.Sprintf("Direct IP Connect: %d candidate(s)", len(directCandidates)),
+		fmt.Sprintf("TLS Cert Verification: %d candidate(s)", len(certCandidates)),
+		fmt.Sprintf("Subnet Cert Scan: %d candidate(s)", len(siblingCandidates)),
+		fmt.Sprintf("Censys/DNS History/Provider: %d candidate(s)", len(censysCandidates)),
 	}
 	result.Findings = append(result.Findings, scanner.Finding{
 		Category:   "origin_summary",
@@ -901,6 +918,400 @@ func (f *Finder) probeOriginHTTP(ctx context.Context, originIP, originalHost str
 	}
 
 	return findings
+}
+
+func (f *Finder) searchCertIPs(ctx context.Context, host, baseDomain string) []originCandidate {
+	var candidates []originCandidate
+
+	// Method 1: Use Censys search (free tier) to find IPs serving this domain's cert
+	censysIPs := f.queryCensysSearch(ctx, host)
+	for _, ip := range censysIPs {
+		if !isInCDNRange(ip) && !isIPv6(ip) {
+			if matchesCert(ip, host) {
+				candidates = append(candidates, originCandidate{
+					IP:     ip,
+					Source: "Censys Cert Search",
+					Detail: fmt.Sprintf("Censys found IP %s serving TLS cert for %s", ip, host),
+					Score:  6,
+				})
+			}
+		}
+	}
+
+	// Method 2: Search via DNS history / aggregator endpoints
+	histIPs := f.queryDNSHistory(ctx, host)
+	for _, ip := range histIPs {
+		if !isInCDNRange(ip) && !isIPv6(ip) {
+			// Verify with TLS cert — only add if cert matches or at least port 80/443 is open
+			if matchesCert(ip, host) {
+				candidates = append(candidates, originCandidate{
+					IP:     ip,
+					Source: "DNS History + Cert Match",
+					Detail: fmt.Sprintf("Historical IP %s serves valid TLS cert for %s — CONFIRMED ORIGIN", ip, host),
+					Score:  8,
+				})
+			} else {
+				// Check if port 80 or 443 is reachable
+				conn, err := net.DialTimeout("tcp", ip+":443", 3*time.Second)
+				if err == nil {
+					conn.Close()
+					candidates = append(candidates, originCandidate{
+						IP:     ip,
+						Source: "DNS History",
+						Detail: fmt.Sprintf("Historical DNS %s → %s (port 443 open, cert mismatch)", host, ip),
+						Score:  2,
+					})
+				}
+			}
+		}
+	}
+
+	// Method 3: SecurityTrails-style ping check for common hosting providers
+	// Try the domain on common hosting IPs via cert check
+	providerIPs := f.queryProviderDNS(ctx, host, baseDomain)
+	for _, ip := range providerIPs {
+		if !isInCDNRange(ip) && !isIPv6(ip) {
+			if matchesCert(ip, host) {
+				candidates = append(candidates, originCandidate{
+					IP:     ip,
+					Source: "Provider DNS Discovery",
+					Detail: fmt.Sprintf("Hosting provider DNS resolved %s to %s with matching cert", host, ip),
+					Score:  6,
+				})
+			}
+		}
+	}
+
+	return candidates
+}
+
+func (f *Finder) queryCensysSearch(ctx context.Context, host string) []string {
+	var ips []string
+
+	// Query Censys via their public search API (no auth needed for basic search)
+	searchURL := fmt.Sprintf("https://search.censys.io/api/v2/hosts/search?q=services.tls.certificates.leaf.names:%s&per_page=25", host)
+	resp, err := f.client.Get(ctx, searchURL, map[string]string{
+		"Accept": "application/json",
+	})
+	if err != nil {
+		return ips
+	}
+
+	// Parse IPs from the response body
+	body := string(resp.Body)
+	ips = append(ips, extractAllIPs(body)...)
+
+	return ips
+}
+
+func (f *Finder) queryDNSHistory(ctx context.Context, host string) []string {
+	var allIPs []string
+
+	// Method: Use ViewDNS.info IP history (no API key needed)
+	viewdnsURL := fmt.Sprintf("https://viewdns.info/iphistory/?domain=%s", extractBaseDomain(host))
+	resp, err := f.client.Get(ctx, viewdnsURL, map[string]string{
+		"Accept": "text/html",
+	})
+	if err == nil {
+		allIPs = append(allIPs, extractAllIPs(string(resp.Body))...)
+	}
+
+	// Method: Use rapiddns.io
+	rapiddnsURL := fmt.Sprintf("https://rapiddns.io/s/%s?full=1", host)
+	resp, err = f.client.Get(ctx, rapiddnsURL, map[string]string{
+		"Accept": "text/html",
+	})
+	if err == nil {
+		allIPs = append(allIPs, extractAllIPs(string(resp.Body))...)
+	}
+
+	// Deduplicate
+	seen := make(map[string]bool)
+	var unique []string
+	for _, ip := range allIPs {
+		if !seen[ip] {
+			seen[ip] = true
+			unique = append(unique, ip)
+		}
+	}
+	return unique
+}
+
+func (f *Finder) queryProviderDNS(ctx context.Context, host, baseDomain string) []string {
+	var ips []string
+
+	// Try resolving the domain without CDN proxy by using different DNS resolvers
+	// Some providers leak the origin via specific DNS configurations
+	resolvers := []string{
+		"8.8.8.8:53",
+		"1.1.1.1:53",
+		"9.9.9.9:53",
+		"208.67.222.222:53",
+	}
+
+	for _, resolver := range resolvers {
+		r := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				d := net.Dialer{Timeout: 3 * time.Second}
+				return d.DialContext(ctx, "udp", resolver)
+			},
+		}
+
+		resolved, err := r.LookupHost(ctx, host)
+		if err != nil {
+			continue
+		}
+
+		for _, ip := range resolved {
+			if !isIPv6(ip) {
+				ips = append(ips, ip)
+			}
+		}
+
+		// Also try common origin subdomains that might have different DNS
+		originPrefixes := []string{"origin." + baseDomain, "direct." + baseDomain, host}
+		for _, prefix := range originPrefixes {
+			resolved, err := r.LookupHost(ctx, prefix)
+			if err != nil {
+				continue
+			}
+			for _, ip := range resolved {
+				if !isIPv6(ip) {
+					ips = append(ips, ip)
+				}
+			}
+		}
+	}
+
+	seen := make(map[string]bool)
+	var unique []string
+	for _, ip := range ips {
+		if !seen[ip] {
+			seen[ip] = true
+			unique = append(unique, ip)
+		}
+	}
+	return unique
+}
+
+func extractAllIPs(body string) []string {
+	var ips []string
+	seen := make(map[string]bool)
+
+	// Extract IPs using precise pattern matching
+	// Look for X.X.X.X where each X is 1-3 digits
+	for i := 0; i < len(body)-6; i++ {
+		if body[i] < '0' || body[i] > '9' {
+			continue
+		}
+		// Check that the char before is not a digit (avoid matching partial numbers)
+		if i > 0 && body[i-1] >= '0' && body[i-1] <= '9' {
+			continue
+		}
+
+		end := i
+		dots := 0
+		for end < len(body) && end-i < 16 {
+			if body[end] == '.' {
+				dots++
+				if dots > 3 {
+					break
+				}
+			} else if body[end] < '0' || body[end] > '9' {
+				break
+			}
+			end++
+		}
+
+		if dots != 3 || end-i < 7 {
+			continue
+		}
+
+		// Ensure the char after is not a digit
+		if end < len(body) && body[end] >= '0' && body[end] <= '9' {
+			continue
+		}
+
+		candidate := body[i:end]
+		ip := net.ParseIP(candidate)
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+
+		ipStr := ip.String()
+		if seen[ipStr] {
+			continue
+		}
+
+		// Skip private, reserved, and bogus IPs
+		octets := strings.Split(ipStr, ".")
+		if len(octets) != 4 {
+			continue
+		}
+
+		first := octets[0]
+		if first == "127" || first == "0" || first == "10" || first == "255" {
+			continue
+		}
+		if first == "192" && octets[1] == "168" {
+			continue
+		}
+		if first == "169" && octets[1] == "254" {
+			continue
+		}
+		if first == "172" {
+			second := 0
+			fmt.Sscanf(octets[1], "%d", &second)
+			if second >= 16 && second <= 31 {
+				continue
+			}
+		}
+		// Skip IPs ending in .0 or .255 (network/broadcast)
+		if octets[3] == "0" || octets[3] == "255" {
+			continue
+		}
+
+		seen[ipStr] = true
+		ips = append(ips, ipStr)
+	}
+
+	return ips
+}
+
+func (f *Finder) verifyCertOnCandidates(ctx context.Context, targetHost string, existing []originCandidate) []originCandidate {
+	var candidates []originCandidate
+	seen := make(map[string]bool)
+
+	for _, c := range existing {
+		if seen[c.IP] {
+			continue
+		}
+		seen[c.IP] = true
+
+		select {
+		case <-ctx.Done():
+			return candidates
+		default:
+		}
+
+		if matchesCert(c.IP, targetHost) {
+			candidates = append(candidates, originCandidate{
+				IP:     c.IP,
+				Source: "TLS Cert Match",
+				Detail: fmt.Sprintf("IP %s serves a TLS certificate valid for %s — confirmed as real origin", c.IP, targetHost),
+				Score:  5,
+			})
+		}
+	}
+
+	return candidates
+}
+
+func (f *Finder) checkSiblingIPs(ctx context.Context, targetHost string, existing []originCandidate) []originCandidate {
+	var candidates []originCandidate
+
+	seen := make(map[string]bool)
+	for _, c := range existing {
+		seen[c.IP] = true
+	}
+
+	// For each candidate IP, check nearby IPs in the same /24 subnet
+	// This catches cases where the web server is on a different IP in the same hosting block
+	checkedSubnets := make(map[string]bool)
+
+	for _, c := range existing {
+		parts := strings.Split(c.IP, ".")
+		if len(parts) != 4 {
+			continue
+		}
+		subnet := parts[0] + "." + parts[1] + "." + parts[2]
+		if checkedSubnets[subnet] {
+			continue
+		}
+		checkedSubnets[subnet] = true
+
+		// Scan key IPs in the /24: .1, .2, and nearby the known IP
+		baseOctet := 0
+		fmt.Sscanf(parts[3], "%d", &baseOctet)
+
+		checkIPs := []int{1, 2}
+		for delta := -3; delta <= 3; delta++ {
+			candidate := baseOctet + delta
+			if candidate > 0 && candidate < 255 {
+				checkIPs = append(checkIPs, candidate)
+			}
+		}
+
+		uniqueCheck := make(map[int]bool)
+		for _, ip := range checkIPs {
+			if uniqueCheck[ip] {
+				continue
+			}
+			uniqueCheck[ip] = true
+
+			select {
+			case <-ctx.Done():
+				return candidates
+			default:
+			}
+
+			candidateIP := fmt.Sprintf("%s.%d", subnet, ip)
+			if seen[candidateIP] || isInCDNRange(candidateIP) {
+				continue
+			}
+
+			if matchesCert(candidateIP, targetHost) {
+				seen[candidateIP] = true
+				candidates = append(candidates, originCandidate{
+					IP:     candidateIP,
+					Source: "Subnet Cert Scan",
+					Detail: fmt.Sprintf("IP %s in same /24 as %s serves cert for %s", candidateIP, c.IP, targetHost),
+					Score:  6,
+				})
+			}
+		}
+	}
+
+	return candidates
+}
+
+func matchesCert(ip, targetHost string) bool {
+	conn, err := tls.DialWithDialer(
+		&net.Dialer{Timeout: 3 * time.Second},
+		"tcp",
+		ip+":443",
+		&tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         targetHost,
+		},
+	)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+
+	for _, cert := range conn.ConnectionState().PeerCertificates {
+		if cert.VerifyHostname(targetHost) == nil {
+			return true
+		}
+		for _, san := range cert.DNSNames {
+			if san == targetHost {
+				return true
+			}
+			// Check wildcard match
+			if strings.HasPrefix(san, "*.") {
+				domain := san[2:]
+				if strings.HasSuffix(targetHost, domain) {
+					parts := strings.TrimSuffix(targetHost, domain)
+					if strings.Count(parts, ".") <= 1 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func extractIPFromValue(s string) string {
