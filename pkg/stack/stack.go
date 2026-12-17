@@ -291,6 +291,12 @@ func (p *Profiler) detectTechnologies(ctx context.Context, resp *httpclient.Resp
 			}
 
 			if probeResp.StatusCode == 200 {
+				// Content-type validation: if path expects a specific file type
+				// but response is HTML, it's an SPA/catch-all, not the real file
+				ct := strings.ToLower(probeResp.Headers.Get("Content-Type"))
+				if isNonHTMLPath(path) && strings.Contains(ct, "text/html") {
+					continue
+				}
 				// If SPA, skip unless the body is genuinely different from homepage
 				if isSPA && bodySimilar(homeBody, probeResp.Body) {
 					continue
@@ -325,26 +331,31 @@ func bodySimilar(a, b []byte) bool {
 		return false
 	}
 
-	// Method 1: If the first 200 bytes match (same HTML shell), it's the same SPA page
-	prefixLen := 200
+	// Exact hash match
+	if md5.Sum(a) == md5.Sum(b) {
+		return true
+	}
+
+	// If the first 512 bytes match, it's the same SPA shell
+	prefixLen := 512
 	if la < prefixLen {
 		prefixLen = la
 	}
 	if lb < prefixLen {
 		prefixLen = lb
 	}
-	if string(a[:prefixLen]) == string(b[:prefixLen]) {
+	if prefixLen > 0 && string(a[:prefixLen]) == string(b[:prefixLen]) {
 		return true
 	}
 
-	// Method 2: If lengths are within 15% of each other, consider similar
+	// If lengths are within 5% of each other, likely same dynamic page
 	diff := la - lb
 	if diff < 0 {
 		diff = -diff
 	}
-	threshold := la * 15 / 100
-	if threshold < 100 {
-		threshold = 100
+	threshold := la * 5 / 100
+	if threshold < 50 {
+		threshold = 50
 	}
 	return diff < threshold
 }
@@ -431,6 +442,11 @@ func (p *Profiler) analyzeErrorPages(ctx context.Context, isSPA bool, homeBody [
 		}
 
 		if resp.StatusCode == 200 {
+			ct := strings.ToLower(resp.Headers.Get("Content-Type"))
+			// If this path expects a non-HTML file but we got HTML back, skip (SPA catch-all)
+			if isNonHTMLPath(ep.path) && strings.Contains(ct, "text/html") {
+				continue
+			}
 			// SPA returns 200 for everything — skip unless body is genuinely different
 			if isSPA && bodySimilar(homeBody, resp.Body) {
 				continue
@@ -445,7 +461,8 @@ func (p *Profiler) analyzeErrorPages(ctx context.Context, isSPA bool, homeBody [
 				}
 			}
 			if ep.path == "/.env" {
-				if strings.Contains(string(resp.Body), "=") {
+				bodyStr := string(resp.Body)
+				if strings.Contains(bodyStr, "=") && !strings.Contains(ct, "text/html") {
 					detail = "Environment file exposed — may contain secrets"
 				} else {
 					continue
@@ -545,6 +562,17 @@ func (p *Profiler) analyzeSecurityHeaders(resp *httpclient.Response) []scanner.F
 	})
 
 	return findings
+}
+
+func isNonHTMLPath(path string) bool {
+	nonHTMLExts := []string{".js", ".css", ".json", ".xml", ".txt", ".php", ".ini", ".sql", ".bak"}
+	lp := strings.ToLower(path)
+	for _, ext := range nonHTMLExts {
+		if strings.HasSuffix(lp, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsCI(s, substr string) bool {

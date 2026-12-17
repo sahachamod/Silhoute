@@ -152,7 +152,7 @@ func (s *Scanner) Scan(ctx context.Context) scanner.ModuleResult {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			addr := fmt.Sprintf("%s:%d", targetIP, p)
+			addr := net.JoinHostPort(targetIP, fmt.Sprintf("%d", p))
 			conn, err := net.DialTimeout("tcp", addr, s.timeout)
 			if err != nil {
 				return

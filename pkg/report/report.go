@@ -34,7 +34,7 @@ func WriteText(w io.Writer, result *scanner.ScanResult) {
 	hdrColor.Fprintln(w, "  ┌──────────────────────────────────────────────────────────┐")
 	hdrColor.Fprintf(w, "  │")
 	boldWhite.Fprintf(w, "  SILHOUETTE")
-	dimColor.Fprintf(w, " v3.0")
+	dimColor.Fprintf(w, " v3.1")
 	hdrColor.Fprintf(w, "  —  ")
 	txtColor.Fprintf(w, "Infrastructure Security Profile")
 	hdrColor.Fprintln(w, "       │")

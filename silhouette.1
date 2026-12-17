@@ -1,0 +1,194 @@
+.\" Manpage for silhouette
+.\" Copyright (c) 2026 Sahan Chamod. MIT License.
+.TH SILHOUETTE 1 "December 2026" "silhouette 3.1.0" "User Commands"
+.SH NAME
+silhouette \- advanced infrastructure fingerprinting and security profiling tool
+.SH SYNOPSIS
+.B silhouette
+.B \-t
+.I URL
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B silhouette
+builds a complete security profile of a target's infrastructure from a single
+URL. It runs 13 specialized modules covering WAF detection, CDN fingerprinting,
+technology stack profiling, WAF bypass testing (135+ encoded variants), origin
+IP discovery behind CDN/WAF, and more.
+.PP
+Written in Go for speed and single\-binary portability. Designed for penetration
+testers, red teamers, and security auditors.
+.SH OPTIONS
+.TP
+.BR \-t ", " \-\-target " " \fIURL\fR
+Target URL (required). Must begin with http:// or https://.
+.TP
+.BR \-m ", " \-\-modules " " \fIMODULES\fR
+Comma\-separated list of modules to run. Use
+.B all
+to run every module (the default). See
+.B MODULES
+below for the full list.
+.TP
+.BR \-o ", " \-\-output " " \fIFORMAT\fR
+Output format:
+.BR text " (default),"
+.BR json ", or"
+.BR html .
+.TP
+.BR \-f ", " \-\-file " " \fIPATH\fR
+Write output to a file instead of stdout.
+.TP
+.BR \-v ", " \-\-verbose
+Enable verbose output.
+.TP
+.BR \-q ", " \-\-quiet
+Quiet mode; suppress banner and progress messages.
+.TP
+.BR \-A ", " \-\-user\-agent " " \fISTRING\fR
+Custom User\-Agent header. Defaults to a Chrome 120 string.
+.TP
+.BR \-\-proxy " " \fIURL\fR
+Route requests through an HTTP or SOCKS proxy (e.g.\&
+.IR http://127.0.0.1:8080 ).
+.TP
+.BR \-k ", " \-\-insecure
+Skip TLS certificate verification.
+.TP
+.BR \-\-timeout " " \fISECONDS\fR
+Per\-request timeout. Default: 15.
+.TP
+.BR \-\-threads " " \fIN\fR
+Maximum concurrent module threads. Default: 5.
+.TP
+.BR \-\-rate\-limit " " \fIMS\fR
+Minimum milliseconds between requests. Default: 100.
+.TP
+.BR \-\-shodan\-key " " \fIKEY\fR
+Shodan API key for SSL certificate and favicon hash search (origin module).
+May also be set via the
+.B SHODAN_API_KEY
+environment variable.
+.TP
+.BR \-\-censys\-id " " \fIID\fR
+Censys API ID for authenticated certificate search (origin module). May also
+be set via the
+.B CENSYS_API_ID
+environment variable.
+.TP
+.BR \-\-censys\-secret " " \fISECRET\fR
+Censys API secret (origin module). May also be set via the
+.B CENSYS_API_SECRET
+environment variable.
+.SH MODULES
+.TP
+.B waf
+WAF detection and fingerprinting. Identifies 20+ WAF vendors through passive
+header analysis and active differential response testing.
+.TP
+.B cdn
+CDN and reverse proxy identification via headers, CNAME chains, and cache
+behavior.
+.TP
+.B tls
+TLS certificate and configuration intelligence. Extracts SANs, checks
+certificate chains, scores cipher suites, and mines Certificate Transparency
+logs.
+.TP
+.B stack
+Technology stack detection. Identifies web servers, languages, frameworks,
+CMS platforms, and API gateways. SPA\-aware to eliminate false positives on
+single\-page applications. Grades security headers A\(enF.
+.TP
+.B firewall
+Firewall rule inference and gap analysis. Tests HTTP methods, sensitive paths,
+header filtering, User\-Agent blocking, and content\-type filtering.
+.TP
+.B bypass
+WAF bypass engine. Sends 25 base payloads across 12 attack categories (SQLi,
+XSS, LFI, RCE, XXE, SSRF, SSTI, NoSQLi, CRLF, LDAP, Open Redirect,
+Log4j/ShellShock), generates 135+ encoded variants against blocked payloads,
+and tests 20 header\-based bypass techniques.
+.TP
+.B jsintel
+JavaScript source intelligence extraction. Finds API keys, endpoints, secrets,
+and internal URLs in linked JavaScript files.
+.TP
+.B dns
+DNS record analysis and email security audit. Checks A, AAAA, MX, TXT, NS,
+CNAME, SOA records and evaluates SPF, DKIM, and DMARC configuration.
+.TP
+.B cloud
+Cloud provider and region detection from IP ranges and response headers.
+.TP
+.B cors
+CORS misconfiguration testing. Checks for wildcard origins, null origin
+reflection, and credential leaks.
+.TP
+.B portscan
+TCP port scanning. Tests 60 common ports plus extended service ports.
+.TP
+.B subdomain
+Subdomain enumeration via Certificate Transparency logs (crt.sh) and
+dictionary brute force.
+.TP
+.B origin
+Real origin IP discovery behind CDN/WAF. Uses MX records, SPF parsing,
+subdomain resolution, header leaks, TLS certificate matching, sibling IP
+scanning, CrimeFlare lookup, favicon hashing (MurmurHash3), certificate
+fingerprinting (SHA\-256), hosting provider range scans, and Shodan/Censys
+API search.
+.SH EXAMPLES
+.PP
+Full scan of a target:
+.RS 4
+.B silhouette \-t https://example.com
+.RE
+.PP
+Run only WAF detection and bypass testing:
+.RS 4
+.B silhouette \-t https://example.com \-m waf,bypass
+.RE
+.PP
+Origin discovery with Shodan API key:
+.RS 4
+.B silhouette \-t https://example.com \-m origin \-\-shodan\-key sk\-XXXX
+.RE
+.PP
+Save JSON results to a file:
+.RS 4
+.B silhouette \-t https://example.com \-o json \-f results.json
+.RE
+.PP
+Scan through Burp Suite proxy:
+.RS 4
+.B silhouette \-t https://example.com \-\-proxy http://127.0.0.1:8080 \-k
+.RE
+.PP
+Quiet scan with rate limiting:
+.RS 4
+.B silhouette \-t https://example.com \-q \-\-rate\-limit 500
+.RE
+.SH ENVIRONMENT
+.TP
+.B SHODAN_API_KEY
+Shodan API key. Used by the origin module when \fB\-\-shodan\-key\fR is not set.
+.TP
+.B CENSYS_API_ID
+Censys API ID. Used by the origin module when \fB\-\-censys\-id\fR is not set.
+.TP
+.B CENSYS_API_SECRET
+Censys API secret. Used by the origin module when \fB\-\-censys\-secret\fR is not
+set.
+.SH EXIT STATUS
+.TP
+.B 0
+Scan completed successfully.
+.TP
+.B 1
+An error occurred (invalid target, network failure, etc.).
+.SH BUGS
+Report bugs at: https://github.com/sahachamod/Silhouette/issues
+.SH AUTHOR
+Sahan Chamod <https://github.com/sahachamod>
+.SH LICENSE
+MIT License. Copyright (c) 2026 Sahan Chamod.

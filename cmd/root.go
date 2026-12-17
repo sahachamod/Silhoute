@@ -31,7 +31,7 @@ import (
 	"github.com/darkcipher/silhouette/pkg/waf"
 )
 
-const version = "3.0.0"
+const version = "3.1.0"
 
 var banner = `
    _____ _ _ _                      _   _
@@ -61,8 +61,9 @@ var (
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "silhouette",
-	Short: "Advanced infrastructure fingerprinting and security profiling tool",
+	Use:     "silhouette",
+	Short:   "Advanced infrastructure fingerprinting and security profiling tool",
+	Version: version,
 	Long: `Silhouette — Infrastructure Fingerprinting Tool v` + version + `
 
 An advanced reconnaissance tool that builds a complete security profile
@@ -74,7 +75,7 @@ MODULES:
   tls       Certificate & TLS configuration intelligence
   stack     Technology stack & security header profiling
   firewall  Firewall rule inference & gap analysis
-  bypass    WAF bypass technique testing engine
+  bypass    WAF bypass engine (135+ encoded variants, 12 attack categories)
   jsintel   JavaScript source intelligence extraction
   dns       DNS record analysis & email security audit
   cloud     Cloud provider & region detection
@@ -83,7 +84,14 @@ MODULES:
   subdomain Subdomain enumeration (CT logs + brute force)
   origin    Real origin IP discovery behind CDN/WAF
 
-Designed for penetration testers, red teamers, and security auditors.`,
+EXAMPLES:
+  silhouette -t https://example.com                      Full scan
+  silhouette -t https://example.com -m waf,bypass        Specific modules
+  silhouette -t https://example.com -o json -f out.json  JSON output
+  silhouette -t https://example.com --shodan-key KEY     With Shodan API
+
+Designed for penetration testers, red teamers, and security auditors.
+https://github.com/sahachamod/Silhouette`,
 	RunE: runScan,
 }
 

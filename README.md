@@ -1,187 +1,167 @@
 # Silhouette
 
-**Infrastructure Fingerprinting & Security Profiling Tool**
+**Advanced infrastructure fingerprinting and security profiling tool**
 
-Silhouette builds a complete security profile of a target's infrastructure from a single URL. It identifies WAFs, CDNs, reverse proxies, technology stacks, TLS configurations, and firewall rules — all in one focused scan.
+[![Go Version](https://img.shields.io/badge/Go-1.21+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/sahachamod/Silhouette?style=flat)](https://github.com/sahachamod/Silhouette/releases)
+
+## About
+
+Silhouette builds a complete security profile of a target's infrastructure from a single URL. It combines 13 specialized modules covering WAF detection, CDN fingerprinting, technology stack profiling, WAF bypass testing with 135+ encoded variants, origin IP discovery behind CDN/WAF, and more. Written in Go for speed and single-binary portability.
 
 Designed for penetration testers, red teamers, and security auditors.
 
 ## Features
 
-### WAF Detection & Fingerprinting
-- Passive detection through response headers, cookies, and body patterns
-- Active detection via differential response analysis with categorized payloads
-- Identifies 20+ WAF vendors: Cloudflare, AWS WAF, Akamai, Imperva, ModSecurity, F5 BIG-IP, Sucuri, Fortinet, Barracuda, and more
-- Coverage gap analysis — shows which attack categories bypass the WAF
-
-### CDN / Reverse Proxy Detection
-- Header-based CDN identification (15+ providers)
-- DNS CNAME chain analysis
-- Proxy layer detection via `Via` headers
-- Cache behavior analysis
-
-### TLS Intelligence
-- Full certificate chain analysis
-- Subject Alternative Name (SAN) extraction — discovers related domains
-- Certificate Transparency log mining via crt.sh
-- Identifies internal/dev/staging hostnames leaked in certificates
-- TLS version and cipher suite assessment
-- Certificate misconfiguration detection (expired, weak keys, self-signed)
-
-### Technology Stack Profiling
-- Web server identification and version extraction
-- Language/runtime detection (PHP, Python, Node.js, Java, .NET)
-- Framework and CMS detection (WordPress, Drupal, Laravel, Django, Next.js, etc.)
-- API gateway identification (Kong, AWS API Gateway, Envoy, Traefik)
-- Security header scoring (A-F grade)
-- Sensitive path discovery (.git, .env, server-status, actuator, etc.)
-
-### Firewall Rule Inference
-- HTTP method filtering detection
-- Sensitive path blocking analysis
-- Header-based filtering (X-Forwarded-For, Host header, Origin)
-- User-Agent filtering (security tool signatures)
-- Content-type filtering
-- Overall filtering posture assessment
+| Module | Description |
+|--------|-------------|
+| `waf` | WAF detection and fingerprinting (Cloudflare, AWS WAF, Akamai, ModSecurity, Sucuri, etc.) |
+| `cdn` | CDN and reverse proxy identification |
+| `tls` | TLS certificate and configuration intelligence |
+| `stack` | Technology stack detection with SPA-aware false positive elimination |
+| `firewall` | Firewall rule inference and gap analysis |
+| `bypass` | WAF bypass engine with 135+ encoded variants across 12 attack categories |
+| `jsintel` | JavaScript source intelligence extraction |
+| `dns` | DNS record analysis and email security audit |
+| `cloud` | Cloud provider and region detection |
+| `cors` | CORS misconfiguration testing |
+| `portscan` | TCP port scanning (60 common + extended ports) |
+| `subdomain` | Subdomain enumeration via CT logs and brute force |
+| `origin` | Real origin IP discovery behind CDN/WAF (MX, SPF, cert matching, CrimeFlare, Shodan/Censys) |
 
 ## Installation
 
-### From Source
+### From source
 
 ```bash
-git clone https://github.com/darkcipher/silhouette.git
-cd silhouette
-make build
-sudo make install
+git clone https://github.com/sahachamod/Silhouette.git
+cd Silhouette
+go build -o silhouette .
+sudo mv silhouette /usr/local/bin/
 ```
 
-### Kali Linux Quick Install
+### With go install
 
 ```bash
-git clone https://github.com/darkcipher/silhouette.git
-cd silhouette
-chmod +x scripts/install-kali.sh
-./scripts/install-kali.sh
+go install github.com/sahachamod/Silhouette@latest
 ```
 
-### Pre-built Binaries
+### Install man page (optional)
 
 ```bash
-# Build for all platforms
-make build-all
+sudo install -m 644 silhouette.1 /usr/share/man/man1/
 ```
 
 ## Usage
 
-### Basic Scan
-
 ```bash
+# Full scan (all 13 modules)
 silhouette -t https://example.com
+
+# Run specific modules
+silhouette -t https://example.com -m waf,bypass,origin
+
+# Origin discovery with Shodan API key
+silhouette -t https://example.com -m origin --shodan-key YOUR_KEY
+
+# Save results to file
+silhouette -t https://example.com -o json -f results.json
+silhouette -t https://example.com -o html -f report.html
+
+# Route through a proxy (e.g. Burp Suite)
+silhouette -t https://example.com --proxy http://127.0.0.1:8080
+
+# Custom rate limiting (ms between requests)
+silhouette -t https://example.com --rate-limit 200
+
+# Skip TLS verification
+silhouette -t https://example.com -k
 ```
 
-### JSON Output
+## Flags
 
-```bash
-silhouette -t https://example.com -o json -f report.json
-```
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-t, --target` | *(required)* | Target URL |
+| `-m, --modules` | `all` | Modules to run (comma-separated) |
+| `-o, --output` | `text` | Output format: `text`, `json`, `html` |
+| `-f, --file` | &mdash; | Save output to file |
+| `-v, --verbose` | `false` | Verbose output |
+| `-q, --quiet` | `false` | Quiet mode (minimal output) |
+| `-A, --user-agent` | Chrome UA | Custom User-Agent string |
+| `--proxy` | &mdash; | HTTP/SOCKS proxy URL |
+| `-k, --insecure` | `false` | Skip TLS certificate verification |
+| `--timeout` | `15` | Request timeout in seconds |
+| `--threads` | `5` | Maximum concurrent module threads |
+| `--rate-limit` | `100` | Minimum milliseconds between requests |
+| `--shodan-key` | &mdash; | Shodan API key (origin module) |
+| `--censys-id` | &mdash; | Censys API ID (origin module) |
+| `--censys-secret` | &mdash; | Censys API secret (origin module) |
 
-### Select Specific Modules
+## WAF Bypass Engine
 
-```bash
-# WAF and TLS only
-silhouette -t https://example.com -m waf,tls
+The bypass module tests **25 base payloads** across 12 attack categories, then generates **135+ encoded variants** against any payload the WAF blocks, plus **20 header-based bypass techniques**.
 
-# Stack profiling only
-silhouette -t https://example.com -m stack
-```
+**Attack categories:** SQLi, XSS, LFI, RCE, XXE, SSRF, SSTI, NoSQLi, CRLF, LDAP Injection, Open Redirect, Log4j/ShellShock
 
-### Through a Proxy (Burp Suite)
+**Encoding techniques:**
 
-```bash
-silhouette -t https://example.com --proxy http://127.0.0.1:8080 -k
-```
+- URL encoding, double-URL encoding, triple-URL encoding
+- Unicode (`%uXXXX`), hex encoding, HTML entity (hex and decimal)
+- Overlong UTF-8, UTF-16 encoding
+- Case mixing, inline SQL comments, MySQL version comments
+- Whitespace substitution (tab, LF, CR, vertical tab, form feed, NBSP)
+- Null byte injection, HTTP Parameter Pollution (HPP)
+- JavaScript obfuscation (fromCharCode, atob, Function constructor, template literals)
+- Shell tricks (IFS, brace expansion, printf hex, base64 decode, rev)
 
-### Custom User-Agent
+**Header bypasses:** IP spoofing (8 headers), URL rewrite (3 techniques), method override, content-type mismatch, transfer-encoding tricks.
 
-```bash
-silhouette -t https://example.com -A "Googlebot/2.1"
-```
+## Origin IP Discovery
 
-### Rate Limited Scan
+The origin module uses a multi-technique pipeline to uncover the real server IP behind a CDN or WAF:
 
-```bash
-silhouette -t https://example.com --rate-limit 500
-```
+1. **MX record analysis** &mdash; mail servers often share hosting with the web server
+2. **SPF record parsing** &mdash; extracts IP ranges from SPF `ip4:` directives
+3. **Subdomain enumeration** &mdash; resolves subdomains that may bypass CDN
+4. **HTTP header leaks** &mdash; checks for origin IP in response headers
+5. **Direct connection** &mdash; connects to the resolved IP with the Host header set
+6. **TLS certificate matching** &mdash; verifies candidate IPs serve the correct certificate
+7. **Sibling IP scanning** &mdash; checks adjacent IPs in the same /24 subnet
+8. **CrimeFlare lookup** &mdash; queries leaked Cloudflare origin databases
+9. **Favicon hash (MurmurHash3)** &mdash; generates Shodan `http.favicon.hash` search query
+10. **Certificate fingerprint (SHA-256)** &mdash; generates Censys/Shodan cert search query
+11. **Hosting provider range scan** &mdash; NS-based provider detection + crt.sh cross-reference
+12. **Shodan API search** &mdash; SSL cert CN and favicon hash search (requires `--shodan-key`)
+13. **Censys API search** &mdash; authenticated certificate search (requires `--censys-id` and `--censys-secret`)
 
-## All Options
+## Output Formats
 
-```
-Flags:
-  -t, --target string       Target URL (required)
-  -m, --modules string      Modules: all,waf,cdn,tls,stack,firewall (default "all")
-  -o, --output string       Output format: text, json (default "text")
-  -f, --file string         Write output to file
-  -A, --user-agent string   User-Agent string
-      --proxy string        HTTP/SOCKS proxy URL
-  -k, --insecure            Skip TLS certificate verification
-      --timeout int         Request timeout in seconds (default 10)
-      --threads int         Concurrent module threads (default 5)
-      --rate-limit int      Min milliseconds between requests (default 100)
-  -v, --verbose             Verbose output
-  -q, --quiet               Quiet mode
-  -h, --help                Help
-```
+| Format | Description |
+|--------|-------------|
+| `text` | Colored terminal output with box-drawing layout and severity grouping |
+| `json` | Machine-readable structured output for scripting and tool integration |
+| `html` | Dark-themed standalone HTML report for sharing and archiving |
 
-## Example Output
+## Environment Variables
 
-```
-  ╔═══════════════════════════════════════════════════╗
-  ║          SILHOUETTE — Scan Results                ║
-  ╚═══════════════════════════════════════════════════╝
-
-  ── Target Information ──────────────────────────────
-   Target   : https://example.com
-   IP       : 93.184.216.34
-   Duration : 12.45 seconds
-   Requests : 47
-
-  ── Quick Summary ──────────────────────────────────
-   WAF       : Cloudflare
-   CDN       : Cloudflare
-   Server    : cloudflare
-   TLS       : TLS 1.3
-   Findings  : 34
-
-  ── WAF ────────────────────────────────────────────
-   ● Cloudflare: Detected (Passive) [Certain]
-     Header server: cloudflare
-     ‣ Header cf-ray: 8a1b2c3d4e5f-LAX
-   ● Active Blocking Detected: 8/10 payloads blocked [Certain]
-     Blocked payload types: SQLi Basic, SQLi UNION, XSS Basic, ...
-   ● WAF Coverage Gap: 2 payload types not blocked [Medium]
-     Unblocked categories: LDAP Injection, SSRF Probe
-
-  ── TLS ────────────────────────────────────────────
-   ● TLS Version: TLS 1.3 [Certain]
-   ● Certificate Subject: example.com [Certain]
-   ● Subdomains from CT Logs: 23 unique hostnames found [Certain]
-   ...
-```
-
-## Modules
-
-| Module     | Description                                      |
-|------------|--------------------------------------------------|
-| `waf`      | WAF detection, fingerprinting, coverage analysis |
-| `cdn`      | CDN and reverse proxy identification             |
-| `tls`      | Certificate and TLS configuration intelligence   |
-| `stack`    | Technology stack and security header profiling    |
-| `firewall` | Firewall rule inference and gap analysis         |
+| Variable | Description |
+|----------|-------------|
+| `SHODAN_API_KEY` | Shodan API key (alternative to `--shodan-key`) |
+| `CENSYS_API_ID` | Censys API ID (alternative to `--censys-id`) |
+| `CENSYS_API_SECRET` | Censys API secret (alternative to `--censys-secret`) |
 
 ## Legal Disclaimer
 
-This tool is intended for authorized security testing and research only. Always obtain proper authorization before scanning any target. The authors are not responsible for any misuse of this tool.
+This tool is intended for **authorized penetration testing and security research only**. Always obtain proper authorization before scanning any target. Unauthorized scanning may violate applicable laws. The authors are not responsible for misuse of this tool.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+MIT License &mdash; Copyright (c) 2026 Sahan Chamod
+
+See [LICENSE](LICENSE) for the full text.
+
+## Author
+
+**Sahan Chamod** &mdash; [@sahachamod](https://github.com/sahachamod)

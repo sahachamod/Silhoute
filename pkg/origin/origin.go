@@ -1145,7 +1145,7 @@ func (f *Finder) scanOriginPorts(ctx context.Context, ip string) []originPort {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			addr := fmt.Sprintf("%s:%d", ip, p)
+			addr := net.JoinHostPort(ip, fmt.Sprintf("%d", p))
 			conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 			if err != nil {
 				return
